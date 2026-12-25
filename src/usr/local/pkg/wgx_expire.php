@@ -168,10 +168,65 @@ if (is_array($a_peers)) {
     }
 }
 
+$wg_bin  = is_executable('/usr/local/bin/wg') ? '/usr/local/bin/wg' : '/usr/bin/wg';
+
+// === 2.C.1. Key Rotation (3 AM) ===
+// A rotated peer is offline until it gets its new configuration, so no peer is
+// rotated without a week's notice, however overdue it is.
+if (($wgx_settings['auto_cron'] ?? '') === 'true' && $current_hour === 3 && is_array($a_peers)) {
+    $rotation_changed = false;
+    foreach ($a_peers as &$peer) {
+        $interval = (int)($peer['wgx_autorotate'] ?? 0) * 86400;
+        if ($interval <= 0) continue;
+
+        $descr = $peer['descr'] ?? 'Unknown';
+        if (empty($peer['key_created'])) {
+            $peer['key_created'] = $now; // age unknown, so count from today
+            $rotation_changed = true;
+        }
+        $due    = (int)$peer['key_created'] + $interval;
+        $warned = (int)($peer['wgx_rotation_warned'] ?? 0);
+        $told   = $warned >= (int)$peer['key_created']; // not a notice about earlier keys
+
+        if (!$told && $now >= $due - 604800) {
+            $peer['wgx_rotation_warned'] = $now;
+            $rotation_changed = true;
+            $date = date('Y-m-d', max($due, $now + 604800));
+            syslog(LOG_NOTICE, "WG Suite: Keys of peer '{$descr}' will be rotated on {$date}");
+            $mails[] = [
+                "WG Suite Automated Notice\n\nThe keys of peer '{$descr}' will be rotated automatically on {$date}.\n\nFrom then on the peer cannot connect until you export its new configuration from the WG Suite Export page and install it on the device.\n",
+                "WG Suite: Key rotation due soon for '{$descr}'",
+            ];
+        } elseif ($told && $now >= max($due, $warned + 604800)) {
+            // One shell for both keys keeps the private key out of the process list.
+            $pair = [];
+            $wg   = escapeshellarg($wg_bin);
+            exec("k=\$({$wg} genkey) && echo \"\$k\" && echo \"\$k\" | {$wg} pubkey", $pair);
+            if (count(preg_grep('/^[A-Za-z0-9+\/]{43}=$/D', $pair)) !== 2) {
+                syslog(LOG_ERR, "WG Suite: Could not generate new keys for peer '{$descr}', keeping the old ones");
+                continue;
+            }
+            [$peer['privatekey'], $peer['publickey']] = $pair;
+            $peer['key_created'] = $now;
+            $peer['wgx_rotation_warned'] = 0;
+            $rotation_changed = true;
+            syslog(LOG_NOTICE, "WG Suite: Rotated the keys of peer '{$descr}'");
+            $mails[] = [
+                "WG Suite Automated Notice\n\nThe keys of peer '{$descr}' have been rotated. The peer cannot connect until you export its new configuration from the WG Suite Export page and install it on the device.\n",
+                "WG Suite: Keys rotated for '{$descr}'",
+            ];
+        }
+    }
+    unset($peer);
+    if ($rotation_changed) {
+        config_set_path('installedpackages/wireguard/peers/item', $a_peers);
+        $changed = true;
+    }
+}
+
 // === 2.D. Telemetry Archiving ===
 $archive = []; // Initialise before the wg transfer block so quota check always has it
 // even when wg produces no transfer output.
-$wg_bin  = is_executable('/usr/local/bin/wg') ? '/usr/local/bin/wg' : '/usr/bin/wg';
 if (!empty($wg_bin)) {
     $out = [];
     exec(escapeshellarg($wg_bin) . ' show all transfer 2>/dev/null', $out);
@@ -291,7 +346,7 @@ if ($alias_changed) {
 // Before the lookups below: they can wait on the network for a long time, and
 // write_config() would then overwrite whatever an admin saved meanwhile.
 if ($changed) {
-    write_config("WG Suite: Automated peer management (expiry/scheduling/AD sync)");
+    write_config("WG Suite: Automated peer management (expiry/scheduling/AD sync/key rotation)");
 
     if (function_exists('mark_subsystem_dirty')) {
         mark_subsystem_dirty('wireguard');

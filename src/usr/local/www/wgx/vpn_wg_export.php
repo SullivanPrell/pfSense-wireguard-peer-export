@@ -555,6 +555,10 @@ function wgx_ha_build_payload(array $ha): array
         if (isset($wgx['config'][0]['ha_sync'])) {
             unset($wgx['config'][0]['ha_sync']);
         }
+        // Only one box may rotate, or the two end up with different keys.
+        if (isset($wgx['config'][0]['auto_cron'])) {
+            $wgx['config'][0]['auto_cron'] = 'false';
+        }
         $payload['wgexport'] = $wgx;
     }
     if (($ha['sync_fw_rules'] ?? 'true') === 'true') {
@@ -1943,82 +1947,6 @@ function wgx_check_ip_conflicts($tun_name, array $proposed_ips)
     return $conflicts;
 }
 
-// === 3.F. CLI Background Worker (Cron Auto-Rotation) ===
-if (php_sapi_name() === "cli" || empty($_SERVER["REMOTE_ADDR"])) {
-    global $argv;
-    if (isset($argv[1]) && $argv[1] === "cron_rotate") {
-        $a_peers = wgx_get_config_array("peer");
-        $changed = false;
-        foreach ($a_peers as $idx => &$p) {
-            if (
-                !empty($p["wgx_autorotate"]) &&
-                (int) $p["wgx_autorotate"] > 0
-            ) {
-                $created = (int) ($p["key_created"] ?? time());
-                $interval_seconds = (int) $p["wgx_autorotate"] * 86400;
-                $time_until_rotation = ($created + $interval_seconds) - time();
-
-                // Rotation warning — send once when within 7 days of scheduled rotation
-                if ($time_until_rotation > 0 && $time_until_rotation <= 604800 && empty($p["wgx_rotation_warned"])) {
-                    $p["wgx_rotation_warned"] = "1";
-                    $changed = true;
-                    $warn_days = max(1, (int)round($time_until_rotation / 86400));
-                    syslog(LOG_NOTICE, "WG Suite: Key rotation due in {$warn_days} day(s) for peer '{$p["descr"]}'");
-                    if (!function_exists('send_smtp_message')) {
-                        @include_once('/etc/inc/notify.inc');
-                    }
-                    if (function_exists('send_smtp_message') &&
-                        !empty(config_get_path('notifications/smtp/ipaddress'))) {
-                        @send_smtp_message(
-                            "WG Suite Automated Notice\n\nKey rotation is due in approximately {$warn_days} day(s) for peer '{$p["descr"]}'.\n\nWG Suite will rotate the keys automatically on the scheduled date. The peer will receive a new configuration — ensure they are set up to receive updates.\n",
-                                           "WG Suite: Key rotation due soon for '{$p["descr"]}'"
-                        );
-                        }
-                }
-
-                if (time() - $created >= $interval_seconds) {
-                    $pair = wgx_gen_keypair($wg_bin);
-                    if (!empty($pair["pub"])) {
-                        $p["publickey"] = $pair["pub"];
-                        $p["privatekey"] = $pair["priv"];
-                        $p["key_created"] = time();
-                        unset($p["wgx_rotation_warned"]); // reset for next cycle
-                        $changed = true;
-                        wgx_record_config_snapshot($pair["pub"], 'Auto-rotate', [
-                            'tunnel'     => $p["tun"] ?? '',
-                            'new_pubkey' => substr($pair["pub"], 0, 12) . '…',
-                        ]);
-                        syslog(
-                            LOG_NOTICE,
-                            "WGX Auto-Rotate: Rotated keys for peer {$p["descr"]}"
-                        );
-                    }
-                }
-            }
-        }
-        if ($changed) {
-            global $config;
-            if (function_exists("config_set_path")) {
-                config_set_path(
-                    "installedpackages/wireguard/peers/item",
-                    $a_peers
-                );
-            } else {
-                $config["installedpackages"]["wireguard"]["peers"]["item"] = $a_peers;
-            }
-            write_config("WG Suite: Scheduled Auto-Rotation of Peer Keys");
-            sync_package("wireguard");
-            @include_once "/usr/local/pkg/wireguard/includes/wg_globals.inc";
-            @include_once "/usr/local/pkg/wireguard/includes/wg.inc";
-            @include_once "/usr/local/pkg/wireguard/includes/wg_service.inc";
-            if (function_exists("setup_wg")) {
-                setup_wg();
-            }
-        }
-        exit(0);
-    }
-}
-
 // =========================================================================
 // 4.0 AJAX HANDLERS (POST / GET API)
 // =========================================================================
@@ -2216,16 +2144,6 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
             if ($settings["ws_default_path"] === "" || $settings["ws_default_path"][0] !== "/") {
                 $settings["ws_default_path"] = "/tunnel";
             }
-
-            install_cron_job(
-                "/usr/local/bin/php /usr/local/www/wgx/vpn_wg_export.php cron_rotate",
-                $settings["auto_cron"] === "true",
-                "0",
-                "3",
-                "*",
-                "*",
-                "*"
-            );
 
             wgx_save_settings($settings);
             syslog(LOG_NOTICE, "WGX Export Tool: Global Settings saved.");

@@ -124,7 +124,7 @@ class Export(PhpTest):
     def test_ha_sync_carries_policy_rules_and_spares_the_allow_rule(self):
         tier = {"descr": "Zero-Trust [BYOD]: Block x", "type": "block"}
         quota = {"descr": "WG Suite: Block over-quota peers [WGX_THROTTLED]", "type": "block"}
-        primary = config(peer("x"))
+        primary = config(peer("x"), auto_cron="true")
         primary["filter"]["rule"] = [tier, quota, {"descr": "primary's own"}]
         sent = self.run_php(EXPORT, primary, eval="""return [
             '$GLOBALS["wgx_payload_b64"] = "' . base64_encode(json_encode(wgx_ha_build_payload(wgx_ha_load())))
@@ -138,6 +138,8 @@ class Export(PhpTest):
         self.assertTrue(r.json["ok"], r.output)
         self.assertEqual(r.rules, [tier, quota, allow, everything])
         self.assertEqual(list(r.peers), ["x"])
+        settings = r.cfg["installedpackages"]["wgexport"]["config"][0]
+        self.assertEqual(settings["auto_cron"], "false")  # the primary rotates keys, not both
         self.assertIn(["wg_tunnel_sync", ["tun_wg0", "tun_wg1"]], r.calls)
 
     def test_kill_and_disable_override_the_schedule(self):

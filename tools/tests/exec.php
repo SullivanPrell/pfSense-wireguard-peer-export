@@ -2,7 +2,7 @@
 /*
  * exec.php — run one source file against the stub pfSense and report what it did.
  *
- * Reads {file, cfg, post, get, files, eval} as JSON on stdin and writes
+ * Reads {file, cfg, post, get, files, eval, tz} as JSON on stdin and writes
  * {output, cfg, writes, calls, cron, mail, wg, error} as JSON on stdout. One
  * process per case, because the request handlers end in exit().
  *
@@ -12,6 +12,7 @@
  */
 
 $in  = json_decode(stream_get_contents(STDIN), true);
+date_default_timezone_set($in['tz'] ?? 'UTC');
 $src = dirname(__DIR__, 2) . '/src';
 $tmp = getenv('WGX_TEST_DIR');
 $stubs = dirname(__DIR__) . '/render-check/stubs';

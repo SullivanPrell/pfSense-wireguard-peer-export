@@ -194,6 +194,10 @@ function wgx_install(): void
     // path has to be removed explicitly or both entries would run.
     install_cron_job('/usr/local/bin/php -q /usr/local/www/wgx/wgx_expire.php', false);
 
+    // Up to 2.0.0 key rotation had a job of its own, which never got past the
+    // login check. wgx_expire.php does it now.
+    install_cron_job('/usr/local/bin/php /usr/local/www/wgx/vpn_wg_export.php cron_rotate', false);
+
     // Register cron job
     wgx_configure_cron(true);
 

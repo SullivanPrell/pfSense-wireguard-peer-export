@@ -53,6 +53,39 @@ class Cron(PhpTest):
                                       business_hours_start="0", business_hours_end="24"))
         self.assertEqual(r.peers["nights"]["enabled"], "no")
 
+    def rotate(self, *peers, hour=3, auto_cron="true"):
+        # Pick the timezone where it is that hour now ("Etc/GMT-5" is UTC+5).
+        offset = (hour - time.gmtime().tm_hour + 12) % 24 - 12
+        return self.run_php(CRON, config(*peers, auto_cron=auto_cron), tz=f"Etc/GMT{-offset:+d}")
+
+    def test_key_rotation_warns_a_week_ahead(self):
+        def aged(name, days, **extra):
+            return peer(name, wgx_autorotate="90", key_created=str(NOW - days * 86400), **extra)
+        week_ago = str(NOW - 8 * 86400)
+        peers = [aged("fresh", 10), aged("near", 85), aged("overdue", 400),
+                 aged("Due", 91, wgx_rotation_warned=week_ago),
+                 aged("early", 89, wgx_rotation_warned=week_ago),
+                 aged("just-told", 91, wgx_rotation_warned=str(NOW - 86400)),
+                 aged("rekeyed-by-hand", 91, wgx_rotation_warned=str(NOW - 99 * 86400)),
+                 peer("unknown-age", wgx_autorotate="90"), peer("manual")]
+        r = self.rotate(*peers)
+        rotated = [p["descr"] for p in peers if r.peers[p["descr"]]["publickey"] != p["publickey"]]
+        self.assertEqual(rotated, ["Due"])
+        due = r.peers["Due"]
+        self.assertRegex(due["privatekey"], r"^[A-Za-z0-9+/]{43}=$")
+        self.assertAlmostEqual(int(due["key_created"]), NOW, delta=120)
+        self.assertAlmostEqual(int(r.peers["unknown-age"]["key_created"]), NOW, delta=120)
+        self.assertEqual([m[0] for m in r.mail], [
+            "WG Suite: Key rotation due soon for 'near'",
+            "WG Suite: Key rotation due soon for 'overdue'",
+            "WG Suite: Keys rotated for 'Due'",
+            "WG Suite: Key rotation due soon for 'rekeyed-by-hand'"])
+        self.assertIn(["wg_tunnel_sync", ["tun_wg0", "tun_wg1"]], r.calls)
+
+        self.assertEqual(self.rotate(*r.peers.values()).writes, [])
+        self.assertEqual(self.rotate(*peers, hour=4).writes, [])
+        self.assertEqual(self.rotate(*peers, auto_cron="false").writes, [])
+
 
 if __name__ == "__main__":
     unittest.main()
