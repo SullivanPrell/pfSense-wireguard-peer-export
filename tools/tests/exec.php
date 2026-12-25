@@ -2,7 +2,7 @@
 /*
  * exec.php — run one source file against the stub pfSense and report what it did.
  *
- * Reads {file, cfg, post, get, files, server, call} as JSON on stdin and writes
+ * Reads {file, cfg, post, get, files, eval} as JSON on stdin and writes
  * {output, cfg, writes, calls, cron, mail, wg, error} as JSON on stdout. One
  * process per case, because the request handlers end in exit().
  *
@@ -72,7 +72,11 @@ try {
     $main = redirect($in['file']);
     if ($in['file'] !== 'usr/local/pkg/wgexport.inc') { redirect('usr/local/pkg/wgexport.inc'); }
     require $main;
-    if (isset($in['call'])) { echo json_encode($in['call'][0](...array_slice($in['call'], 1))); }
+    if (isset($in['eval'])) {
+        while (ob_get_level()) { ob_end_clean(); }
+        ob_start();
+        echo json_encode(eval($in['eval']));
+    }
 } catch (\Throwable $e) {
     $error = get_class($e) . ': ' . $e->getMessage() . ' at line ' . $e->getLine();
 }

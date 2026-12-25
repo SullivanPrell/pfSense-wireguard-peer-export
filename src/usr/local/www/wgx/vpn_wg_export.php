@@ -558,13 +558,14 @@ function wgx_ha_build_payload(array $ha): array
         $payload['wgexport'] = $wgx;
     }
     if (($ha['sync_fw_rules'] ?? 'true') === 'true') {
-        // Only WGX-managed firewall rules. Match on descr prefix; user's own
-        // custom rules stay untouched on both boxes.
+        // Only the per-peer access policy and over-quota rules. Match on descr
+        // prefix; user's own custom rules stay untouched on both boxes. "WGX:" is
+        // not included: that is the backup's rule that lets this box sync to it.
         $rules = config_get_path('filter/rule', []);
         $wgx_rules = [];
         foreach ((array)$rules as $r) {
             $d = (string)($r['descr'] ?? '');
-            if (stripos($d, 'WGX:') === 0 || stripos($d, 'WG Suite') === 0) {
+            if (stripos($d, 'Zero-Trust [') === 0 || stripos($d, 'WG Suite') === 0) {
                 $wgx_rules[] = $r;
             }
         }
@@ -630,10 +631,10 @@ try {
         if (!empty($rules) && !isset($rules[0])) { $rules = [$rules]; }
         $rules = array_values(array_filter((array)$rules, function($r) {
             $d = (string)($r['descr'] ?? '');
-            return !(stripos($d, 'WGX:') === 0 || stripos($d, 'WG Suite') === 0);
+            return !(stripos($d, 'Zero-Trust [') === 0 || stripos($d, 'WG Suite') === 0);
         }));
-        foreach ($payload['wgx_fw_rules'] as $r) { $rules[] = $r; }
-        config_set_path('filter/rule', $rules);
+        // First, as on the primary: they have to win over the tunnel's allow-all rule.
+        config_set_path('filter/rule', array_merge($payload['wgx_fw_rules'], $rules));
         $add('WGX firewall rules', true, count($payload['wgx_fw_rules']) . ' rule(s) synced');
     }
 

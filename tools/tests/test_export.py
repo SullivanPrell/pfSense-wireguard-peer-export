@@ -4,7 +4,7 @@ import re
 import unittest
 
 import build
-from wgxtest import EXPORT, PhpTest, config, key, peer
+from wgxtest import EXPORT, HOOKS, PhpTest, config, key, peer
 
 
 class Export(PhpTest):
@@ -120,6 +120,25 @@ class Export(PhpTest):
         saved = r.cfg["installedpackages"]["wgexport"]["config"][0]
         self.assertEqual(saved["default_ka"], "15")
         self.assertEqual({k: saved.get(k) for k in kept}, kept)
+
+    def test_ha_sync_carries_policy_rules_and_spares_the_allow_rule(self):
+        tier = {"descr": "Zero-Trust [BYOD]: Block x", "type": "block"}
+        quota = {"descr": "WG Suite: Block over-quota peers [WGX_THROTTLED]", "type": "block"}
+        primary = config(peer("x"))
+        primary["filter"]["rule"] = [tier, quota, {"descr": "primary's own"}]
+        sent = self.run_php(EXPORT, primary, eval="""return [
+            '$GLOBALS["wgx_payload_b64"] = "' . base64_encode(json_encode(wgx_ha_build_payload(wgx_ha_load())))
+            . '";' . wgx_ha_remote_apply_code()];""").json[0]
+
+        allow = {"descr": "WGX: HA Sync inbound from 192.0.2.1", "type": "pass"}
+        everything = {"descr": "Allow WireGuard Traffic", "type": "pass"}
+        backup = config()
+        backup["filter"]["rule"] = [allow, everything, {**tier, "descr": "Zero-Trust [BYOD]: old"}]
+        r = self.run_php(HOOKS, backup, eval=sent + "return json_decode($toreturn, true);")
+        self.assertTrue(r.json["ok"], r.output)
+        self.assertEqual(r.rules, [tier, quota, allow, everything])
+        self.assertEqual(list(r.peers), ["x"])
+        self.assertIn(["wg_tunnel_sync", ["tun_wg0", "tun_wg1"]], r.calls)
 
     def test_kill_and_disable_override_the_schedule(self):
         off = peer("night", enabled="no", wgx_schedule="nights", wgx_sched_off="1")
