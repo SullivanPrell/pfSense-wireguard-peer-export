@@ -2389,12 +2389,12 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 if (($r["interface"] ?? "") !== "wan") { continue; }
                 if ((string)($r["destination"]["port"] ?? "") !== (string)$port) { continue; }
                 // Is the source the same?
-                $r_src = $bits !== null
-                       ? (string)($r["source"]["network"] ?? ($r["source"]["address"] ?? ""))
-                       : (string)($r["source"]["address"] ?? "");
+                // Rules written up to 2.0.0 hold a subnet in "network", which pfSense ignores.
+                $r_src = (string)($r["source"]["address"] ?? ($r["source"]["network"] ?? ""));
                 if ($r_src === $target_src) {
                     $found_at  = $i;
-                    $identical = ($r["descr"] ?? "") === $target_descr
+                    $identical = isset($r["source"]["address"])
+                              && ($r["descr"] ?? "") === $target_descr
                               && ($r["type"] ?? "") === "pass";
                     break;
                 }
@@ -2404,15 +2404,12 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 $steps[] = ["label" => "Firewall rule", "ok" => true,
                             "msg"   => "Rule already present — no changes needed."];
             } else {
-                $source = $bits !== null
-                        ? ["network" => "{$addr}/{$bits}"]
-                        : ["address" => $addr];
                 $new_rule = [
                     "type"        => "pass",
                     "interface"   => "wan",
                     "ipprotocol"  => $is_v6 ? "inet6" : "inet",
                     "protocol"    => "tcp",
-                    "source"      => $source,
+                    "source"      => ["address" => $target_src],
                     "destination" => [
                         "network" => "(self)",
                         "port"    => (string)$port,

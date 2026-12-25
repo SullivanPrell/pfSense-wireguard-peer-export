@@ -48,6 +48,18 @@ class Export(PhpTest):
                 self.assertEqual((r.peers, r.writes, r.wg), ({}, [], []))
         self.assertTrue(self.add(tun="tun_wg1").json["success"])
 
+    def test_ha_allow_rule_takes_a_subnet(self):
+        old = {"type": "pass", "interface": "wan", "source": {"network": "203.0.113.0/24"},
+               "destination": {"network": "(self)", "port": "443"},
+               "descr": "WGX: HA Sync inbound from 203.0.113.0/24"}
+        cfg = config()
+        cfg["filter"]["rule"] = [old]
+        for _ in range(2):  # repairs the old rule, then has nothing to do
+            r = self.post(cfg, "ha_bootstrap_allow", primary_ip="203.0.113.0/24", port="443")
+            self.assertEqual([x["source"] for x in r.rules], [{"address": "203.0.113.0/24"}])
+            cfg = r.cfg
+        self.assertEqual(r.writes, [])
+
     def test_kill_and_disable_override_the_schedule(self):
         off = peer("night", enabled="no", wgx_schedule="nights", wgx_sched_off="1")
         r = self.post(config(off), "kill_peer", tun="tun_wg0", pubkey=key("n"))
