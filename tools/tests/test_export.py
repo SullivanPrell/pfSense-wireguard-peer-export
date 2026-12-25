@@ -1,7 +1,9 @@
 """vpn_wg_export.php request handlers."""
 
+import re
 import unittest
 
+import build
 from wgxtest import EXPORT, PhpTest, config, key, peer
 
 
@@ -91,6 +93,25 @@ class Export(PhpTest):
         r = self.post(cfg, "delete_tunnel", tun_name="tun_wg1", confirm_name="tun_wg1")
         self.assertTrue(r.json["success"], r.output)
         self.assertEqual(r.cfg["nat"]["outbound"]["rule"], keep)
+
+    def test_schedules_from_the_form_are_saved(self):
+        page = (build.SRC / EXPORT).read_text()
+        select = page[page.index('<select id="peerSchedule"'):]
+        options = re.findall(r'<option value="(\w+)"', select[:select.index("</select>")])
+        self.assertIn("date_range", options)
+        for schedule in options:
+            r = self.add(schedule=schedule, sched_date_from="2026-01-01", sched_date_to="2026-02-01")
+            self.assertEqual(r.peers["new"]["wgx_schedule"], schedule)
+        self.assertEqual(r.peers["new"]["wgx_sched_to"], "2026-02-01")
+
+        for bad in ({"schedule": "sometimes"}, {"schedule": "date_range"},
+                    {"schedule": "date_range", "sched_date_to": "2026-02-30"},
+                    {"schedule": "date_range", "sched_date_from": "tomorrow"},
+                    {"schedule": "date_range", "sched_date_from": "2026-03-01",
+                     "sched_date_to": "2026-02-01"}):
+            with self.subTest(bad):
+                r = self.add(**bad)
+                self.assertEqual((r.json["success"], r.peers), (False, {}))
 
     def test_kill_and_disable_override_the_schedule(self):
         off = peer("night", enabled="no", wgx_schedule="nights", wgx_sched_off="1")

@@ -3405,20 +3405,28 @@ Here is your WireGuard VPN configuration for: {$peer_name}
             $schedule = trim($_POST["schedule"] ?? "always");
             $sched_date_from = trim($_POST["sched_date_from"] ?? "");
             $sched_date_to   = trim($_POST["sched_date_to"]   ?? "");
-            if (
-                !in_array(
-                    $schedule,
-                    [
-                        "always",
-                        "weekdays",
-                        "weekends",
-                        "business_hours",
-                        "nights",
-                    ],
-                    true
-                )
-            ) {
-                $schedule = "always";
+            // Refuse a schedule that cannot be enforced rather than saving the peer
+            // as always on. "business", "weekend" and "date_range" are what the form sends.
+            $sched_error = "";
+            if (!in_array($schedule, ["always", "business", "business_hours", "weekend", "weekends", "weekdays", "nights", "date_range"], true)) {
+                $sched_error = "Unknown access schedule.";
+            } elseif ($schedule === "date_range") {
+                foreach ([$sched_date_from, $sched_date_to] as $d) {
+                    if ($d !== "" && (!preg_match('/^(\d{4})-(\d\d)-(\d\d)$/D', $d, $m) || !checkdate((int) $m[2], (int) $m[3], (int) $m[1]))) {
+                        $sched_error = "Schedule dates must be valid and in YYYY-MM-DD format.";
+                    }
+                }
+                if ($sched_date_from . $sched_date_to === "") {
+                    $sched_error = "A date range needs a start or an end date.";
+                } elseif ($sched_date_to !== "" && $sched_date_from > $sched_date_to) {
+                    $sched_error = "The schedule ends before it starts.";
+                }
+            }
+            if ($sched_error !== "") {
+                ob_end_clean();
+                header("Content-Type: application/json");
+                echo json_encode(["success" => false, "message" => $sched_error]);
+                exit();
             }
             $expiry_days = (int) ($_POST["expiry"] ?? 0);
             $peer_quota_exempt =
