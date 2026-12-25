@@ -360,6 +360,9 @@ Full detail in [SECURITY.md](SECURITY.md).
 
 Unofficial community plugin. This project is not affiliated with or supported by Netgate or the pfSense project. Users should review the code before running it on production systems.
 
-License
+## License
 
-This project is licensed under the MIT License --- see the LICENSE file for details.
+This project is licensed under the MIT License. See [LICENSE](LICENSE).
+
+Source files that came from upstream keep the copyright and Apache-2.0 notice
+their author put in them.
