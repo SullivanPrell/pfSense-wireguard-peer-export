@@ -2769,6 +2769,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                     }
                 } elseif ($sub === "disable") {
                     $a_peers[$i]["enabled"] = "no";
+                    unset($a_peers[$i]["wgx_sched_off"]); // or its schedule would re-enable it
                     // Kick the peer out of the kernel immediately — a config
                     // flag alone does not terminate the live session.
                     if (!empty($tun) && !empty($pubkey)) {
@@ -2861,6 +2862,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                     ($p["tun"] ?? "") === $tun
                 ) {
                     $p["enabled"] = "no";
+                    unset($p["wgx_sched_off"]); // or its schedule would re-enable it
                 }
             }
 

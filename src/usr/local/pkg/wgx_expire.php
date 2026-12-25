@@ -36,6 +36,7 @@ register_shutdown_function(function() use ($lock_file) {
 });
 
 $now          = time();
+$wgx_settings = config_get_path('installedpackages/wgexport/config/0', []);
 $changed      = false;
 $alias_changed = false;
 
@@ -136,12 +137,17 @@ if (is_array($a_peers)) {
         }
 
         if ($schedule !== 'always') {
-            if ($should_be_enabled && !$is_enabled && empty($peer['expire_time'])) {
+            // wgx_sched_off marks a peer this block switched off. Only those may be
+            // switched back on: an admin's Kill or Disable has to stick.
+            $expired = !empty($peer['expire_time']) && $now > (int)$peer['expire_time'];
+            if ($should_be_enabled && isset($peer['wgx_sched_off']) && !$expired) {
                 $peer['enabled'] = 'yes';
+                unset($peer['wgx_sched_off']);
                 $changed = true;
                 syslog(LOG_NOTICE, "WG Suite: Schedule ('{$schedule}') starting - Enabled peer '{$peer['descr']}'");
             } elseif (!$should_be_enabled && $is_enabled) {
                 $peer['enabled'] = 'no';
+                $peer['wgx_sched_off'] = '1';
                 $changed = true;
                 syslog(LOG_NOTICE, "WG Suite: Schedule ('{$schedule}') ended - Disabled peer '{$peer['descr']}'");
             }
@@ -233,7 +239,6 @@ if (!empty($wg_bin)) {
 }
 
 // === 2.D.1. Automated Bandwidth Throttling (QoS Alias) ===
-$wgx_settings    = config_get_path('installedpackages/wgexport/config/0', []);
 $quota_limit_gb   = max(1, (int)($wgx_settings['quota_limit_gb'] ?? 100));
 $quota_limit_bytes = $quota_limit_gb * 1024 * 1024 * 1024;
 $throttled_ips    = [];
