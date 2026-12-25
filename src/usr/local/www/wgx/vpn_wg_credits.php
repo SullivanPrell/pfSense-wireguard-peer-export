@@ -100,7 +100,6 @@ Tunnel client auto-reconnect with exponential backoff &mdash;
 GPS check-in rate limiting and file locking &mdash;
 Configurable business hours &mdash;
 Expiry warning emails 24h before peer expiry &mdash;
-DEV nuke gated behind <code>WGX_DEV_MODE</code> constant &mdash;
 WS deployment service probe &mdash;
 Audit log CSV export &mdash;
 Credits tab across all pages
