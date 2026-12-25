@@ -47,7 +47,6 @@ A per-peer diagnostic engine that walks the full connectivity chain and reports 
 9. **Traffic flow** — rx-only or tx-only asymmetry diagnosed separately (one-way traffic is the signature of the rule trap or missing NAT)
 10. **Addressing** — peer /32 inside the tunnel subnet; catches duplicate IPs and duplicate public keys across peers on the same tunnel
 11. **Path-MTU probe** — DF-set ICMP ladder to the live endpoint (1500 → 1492 → 1472 → 1420); prescribes a concrete MTU and MSS clamp when the path is constrained; reports inconclusive rather than a false alarm when the client blocks ICMP
-12. **WebSocket listener** — (WS tunnels only) verifies the TCP WS port has a local listener
 
 The modal shows a colour-coded result for each check and a **Next Step** banner carrying the first failure's remediation so there is no ambiguity about where to start.
 
@@ -96,7 +95,7 @@ Previous versions computed IP capacity and usage incorrectly: `used_ips` increme
 
 - **Visual Telemetry & NOC Dashboard:** A dedicated Network Operations Center (NOC) dashboard featuring live Rx/Tx bandwidth charts, IP subnet exhaustion pie charts with per-tunnel breakdown, a 24-hour aggregated usage trend chart, a live Top Talkers table, and a country distribution panel.
 
-- **Peer Connectivity Doctor:** Per-peer 12-check diagnostic modal covering the full chain from config through kernel, port binding, firewall rules (including the protocol/TCP-flags trap), NAT, handshake, traffic symmetry, addressing conflicts, path-MTU, and WebSocket listener. Each check provides a plain-English result and a concrete remediation step.
+- **Peer Connectivity Doctor:** Per-peer 11-check diagnostic modal covering the full chain from config through kernel, port binding, firewall rules (including the protocol/TCP-flags trap), NAT, handshake, traffic symmetry, addressing conflicts, and path-MTU. Each check provides a plain-English result and a concrete remediation step.
 
 - **Delete Tunnel:** Remove tunnels (and optionally cascade-delete their peers) directly from the WireGuard Status panel, with assignment guard, typed-name confirmation, kernel teardown, NAT cleanup, and HA sync.
 
@@ -110,9 +109,7 @@ Previous versions computed IP capacity and usage incorrectly: `used_ips` increme
 
 - **Import `.conf` Files:** Upload an existing WireGuard configuration file and the UI automatically parses keys, IPs, and endpoints to pre-fill the provisioning modal.
 
-- **Expiration, Identity Sync & Telemetry Daemon:** A background cron job automatically disables peers at their expiration date, syncs with LDAP/Local User accounts (`ad_sync:` prefix) to revoke VPN access when accounts are disabled, and archives bandwidth telemetry for the dashboard.
-
-- **Auto-Update Checker:** A background checker (Daily, Weekly, or Never) alerts you to new versions with a one-click Download & Install Now banner.
+- **Expiration, Identity Sync & Telemetry Daemon:** A background cron job automatically disables peers at their expiration date, disables peers whose description is `ad_sync:<username>` when that account is disabled or missing in the pfSense User Manager (local accounts only; an LDAP-only user counts as missing), and archives bandwidth telemetry for the dashboard.
 
 - **Advanced Peer Management:** Key Rotation (revoke + fresh keypair), Kill Connection (instant kernel drop), and Delete Peer — all from the peer row action buttons.
 
@@ -122,9 +119,7 @@ Previous versions computed IP capacity and usage incorrectly: `used_ips` increme
 
 - **Global Security Policies:** Enforce mandatory Pre-Shared Keys (PSK) for all new peers and configure fallback subnets for split tunnelling.
 
-- **Resilient HA Sync Wizard:** Push peers to a backup node over XMLRPC with a Strict TLS toggle. Failed sync attempts are queued and retried automatically by the daemon.
-
-- **Self-Healing & Persistence:** Auto-Bootstrap persistence survives pfSense firmware upgrades, pre-install backups protect config during updates, and aggressive UI tab healing keeps native menus intact.
+- **Resilient HA Sync Wizard:** Push peers to a backup node over XMLRPC with a Strict TLS toggle. A failed sync is not retried by itself: the next change to a peer syncs everything again, or use Sync Now.
 
 - **100% Offline Assets:** Locally installed JavaScript libraries for QR codes and charts with built-in dependency validation — no external CDN calls.
 
@@ -136,7 +131,7 @@ Previous versions computed IP capacity and usage incorrectly: `used_ips` increme
 
 - **FRR OSPF Dynamic Routing Injection:** Automatically inject new tunnel interfaces into the pfSense FRR OSPF package during setup to broadcast routes across a mesh network.
 
-- **Dedicated System Audit Trail:** The Audit tab filters native pfSense system logs to provide a searchable history of all WG Suite actions — peer creations, deletions, key rotations, S2S deployments.
+- **Dedicated System Audit Trail:** The Audit tab filters native pfSense system logs to provide a searchable history of all WG Suite actions — peer creations, deletions, key rotations.
 
 ---
 
@@ -272,7 +267,7 @@ The suite automatically generates server keys, creates the interface, assigns IP
 
 ### 3. Diagnose a Peer
 
-Click the **stethoscope icon** (🩺) on any peer row to open the Connectivity Doctor. The modal runs all 12 checks against the live system and returns within a few seconds (the path-MTU probe accounts for most of the time). Each failed or warned check shows a concrete fix. Click **Run again** to re-check after making a change.
+Click the **stethoscope icon** (🩺) on any peer row to open the Connectivity Doctor. The modal runs all 11 checks against the live system and returns within a few seconds (the path-MTU probe accounts for most of the time). Each failed or warned check shows a concrete fix. Click **Run again** to re-check after making a change.
 
 ### 4. Delete a Tunnel
 
@@ -287,7 +282,7 @@ The peer list shows tunnel, public key, allowed IPs, live status, and Rx/Tx usag
 - **Rotate Keys:** refresh icon → revoke and re-key
 - **Bandwidth Graph:** bar-chart icon → per-peer 24h graph
 - **Kill Connection:** bolt icon → instant kernel drop
-- **Connectivity Doctor:** stethoscope icon → 12-check diagnostic
+- **Connectivity Doctor:** stethoscope icon → 11-check diagnostic
 - **Delete:** trash icon → permanent removal
 - **Bulk Download:** Download All → archive of every peer's config
 
@@ -302,7 +297,7 @@ The peer list shows tunnel, public key, allowed IPs, live status, and Rx/Tx usag
 - **One-Time Private Keys:** A client's private key is kept in the pfSense config until its configuration is first viewed or exported, then deleted. It is never logged. Older revisions in pfSense's config history, and any config backups made in between, still contain it
 - **Typed-Name Confirmation:** Destructive operations (tunnel deletion) require the name to be typed in the browser and re-verified server-side
 - **Global Security Toggles:** Optional strict PSK enforcement and strict TLS validation on HA sync to prevent MITM attacks
-- **Rate Limiting:** All AJAX endpoints are rate-limited; returning HTTP 429 on excess
+- **Rate Limiting:** Generating keys, adding or deleting a peer, deleting a tunnel and running the Connectivity Doctor share a limit of 30 requests per 10 minutes and session
 - **Audit Logging:** All destructive and provisioning actions are written to the pfSense system log and the WG Suite audit trail
 
 ---
