@@ -10,5 +10,10 @@
   "arch": "*",
   "prefix": "/",
   "licenselogic": "single",
-  "licenses": ["APACHE20"]
+  "licenses": ["MIT"],
+  "scripts": {
+    "post-install": "${PKG_ROOTDIR}/usr/local/bin/php -f ${PKG_ROOTDIR}/etc/rc.packages pfSense-pkg-wg-export POST-INSTALL",
+    "pre-deinstall": "/usr/local/bin/php -f /etc/rc.packages pfSense-pkg-wg-export DEINSTALL",
+    "post-deinstall": "/usr/local/bin/php -f /etc/rc.packages pfSense-pkg-wg-export POST-DEINSTALL"
+  }
 }

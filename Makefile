@@ -9,7 +9,7 @@ PKG         := dist/$(PKG_NAME)-$(PKG_VERSION).pkg
 
 BASE_VERSION := 1.1.0
 
-.PHONY: all build list verify check lint callgraph render test clean help
+.PHONY: all build list verify check lint callgraph render unit test clean help
 
 all: build
 
@@ -21,7 +21,7 @@ build:
 list:
 	@python3 build.py --list
 
-## verify: confirm the built package matches the src/ tree
+## verify: confirm the built package is exactly what this tree builds
 verify: $(PKG)
 	@python3 build.py --verify $(PKG)
 
@@ -54,8 +54,12 @@ render:
 	python3 tools/render-check/drive.py src "$$base"; \
 	rc=$$?; rm -rf "$$base"; exit $$rc
 
-## test: run every check — lint, structure, call graph, render
-test: lint check callgraph render
+## unit: test the package verifier, and the PHP handlers against a stub pfSense
+unit:
+	@PYTHONPATH=. python3 -B -m unittest discover -s tools/tests
+
+## test: run every check — lint, structure, call graph, render, unit
+test: lint check callgraph render unit
 
 ## clean: remove build output
 clean:

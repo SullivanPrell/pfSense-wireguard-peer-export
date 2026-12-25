@@ -261,151 +261,6 @@ if (!empty($used_v6)) {
 }
 
 
-// === [DEV-ONLY] 6.B.NUKE — Full WGX Reset ===
-// Gated by WGX_DEV_MODE constant — never active in production builds.
-// To enable: define('WGX_DEV_MODE', true); in a local dev config file.
-if (defined('WGX_DEV_MODE') && WGX_DEV_MODE && $_POST && isset($_POST['nuke_all'])) {
-    if (!csrf_check()) {
-        header("Location: vpn_wg_setup.php");
-        exit;
-    }
-
-    $nuke_log   = [];
-    $wg_bin     = wgx_setup_find_wg_bin();
-
-    // ── Load WireGuard includes so wg_tunnel_sync / wg_resync are available ──
-    $wg_inc_paths = [
-        '/usr/local/pkg/wireguard/includes',
-        '/usr/local/pkg/wireguard-kmod/includes',
-        '/usr/local/share/pfSense/pkg/wireguard/includes',
-    ];
-    foreach ($wg_inc_paths as $_wg_path) {
-        @include_once("{$_wg_path}/wg_globals.inc");
-        @include_once("{$_wg_path}/wg.inc");
-        @include_once("{$_wg_path}/wg_service.inc");
-        if (function_exists('wg_resync') || function_exists('wg_tunnel_sync')) break;
-    }
-    unset($_wg_path, $wg_inc_paths);
-
-    // ── Collect every tun_wgN name before we wipe config ──
-    $all_tunnels = config_get_path('installedpackages/wireguard/tunnels/item', []);
-    $tun_names   = array_column($all_tunnels, 'name');
-    $tun_names   = array_filter($tun_names);
-
-    // ── 1. Tear down live kernel interfaces ──
-    // interface_bring_down() deregisters from pfSense's subsystem first so the
-    // opt slot is fully freed; ifconfig destroy then removes the kernel object.
-    foreach ($tun_names as $tname) {
-        if (function_exists('interface_bring_down')) {
-            @interface_bring_down($tname);
-        }
-        @mwexec("/sbin/ifconfig " . escapeshellarg($tname) . " destroy 2>/dev/null");
-        $nuke_log[] = "Destroyed kernel interface: {$tname}";
-    }
-
-    // ── 2. Remove all WGX opt interface entries ──
-    // Three-way match to catch every orphan variant left by previous test deploys:
-    //   (a) if field starts with tun_wg   — normal case
-    //   (b) descr starts with WG_VPN      — description-only orphan (if field reassigned)
-    //   (c) if field matches any tun_wgN  — explicit scan of known tunnel names
-    // Any matching optN is also brought down via interface_bring_down() before
-    // removal so pfSense releases the slot in its internal interface assignment
-    // table; without this the slot remains "owned" across reboots even after the
-    // config key is deleted.
-    $all_ifaces  = config_get_path('interfaces', []);
-    $tun_name_set = array_flip($tun_names); // fast lookup
-    foreach ($all_ifaces as $opt_key => $iface_cfg) {
-        if (!preg_match('/^opt\d+$/', $opt_key)) continue;
-        $bound_if  = $iface_cfg['if']    ?? '';
-        $bound_dsc = $iface_cfg['descr'] ?? '';
-        $is_wg = strncmp($bound_if, 'tun_wg', 6) === 0
-               || strncmp($bound_dsc, 'WG_VPN', 6) === 0
-               || isset($tun_name_set[$bound_if]);
-        if (!$is_wg) continue;
-        // Bring down cleanly before deleting from config
-        if (function_exists('interface_bring_down')) {
-            @interface_bring_down($opt_key);
-        }
-        // Also destroy the underlying kernel interface if it still exists
-        if (!empty($bound_if) && strncmp($bound_if, 'tun_wg', 6) === 0) {
-            @mwexec("/sbin/ifconfig " . escapeshellarg($bound_if) . " destroy 2>/dev/null");
-        }
-        config_del_path("interfaces/{$opt_key}");
-        $nuke_log[] = "Removed interface mapping: {$opt_key} → {$bound_if} (descr: {$bound_dsc})";
-    }
-
-    // ── 3. Strip WGX firewall rules (WAN UDP WireGuard + tunnel pass rules) ──
-    $filter_rules = config_get_path('filter/rule', []);
-    if (!is_array($filter_rules)) $filter_rules = [];
-    if (!empty($filter_rules) && !isset($filter_rules[0])) $filter_rules = [$filter_rules];
-
-    $kept_rules = [];
-    foreach ($filter_rules as $r) {
-        $descr = $r['descr'] ?? '';
-        // Match rules created by WG Suite deploy
-        if (
-            strpos($descr, 'WG Suite') !== false
-            || strpos($descr, 'Allow WireGuard') !== false
-            || strpos($descr, 'WG Auto') !== false
-        ) {
-            $nuke_log[] = "Removed firewall rule: " . htmlspecialchars($descr);
-            continue;
-        }
-        $kept_rules[] = $r;
-    }
-    config_set_path('filter/rule', $kept_rules);
-
-    // ── 4. Strip WGX outbound NAT rules ──
-    $nat_rules = config_get_path('nat/outbound/rule', []);
-    if (!is_array($nat_rules)) $nat_rules = [];
-    if (!empty($nat_rules) && !isset($nat_rules[0])) $nat_rules = [$nat_rules];
-
-    $kept_nat = [];
-    foreach ($nat_rules as $r) {
-        $descr = $r['descr'] ?? '';
-        if (
-            strpos($descr, 'WG Auto') !== false
-            || strpos($descr, 'WG Suite') !== false
-        ) {
-            $nuke_log[] = "Removed NAT rule: " . htmlspecialchars($descr);
-            continue;
-        }
-        $kept_nat[] = $r;
-    }
-    config_set_path('nat/outbound/rule', $kept_nat);
-
-    // ── 5. Wipe all WireGuard tunnels (and their peers, which live inside each tunnel entry) ──
-    $peer_count   = 0;
-    $tunnel_count = count($all_tunnels);
-    foreach ($all_tunnels as $t) {
-        $peers = $t['peers']['item'] ?? ($t['peers']['row'] ?? []);
-        if (!empty($peers) && !isset($peers[0])) $peers = [$peers];
-        $peer_count += count($peers);
-    }
-    config_set_path('installedpackages/wireguard/tunnels/item', []);
-    $nuke_log[] = "Removed {$tunnel_count} tunnel(s) and {$peer_count} peer(s) from config";
-
-    // ── 7. Persist and reload ──
-    write_config("WGX DEV: Full nuke — all tunnels, peers, firewall, NAT rules removed");
-    wgx_audit_log("DEV NUKE: Removed all WGX tunnels, peers, firewall and NAT rules");
-
-    // interfaces_configure() reconciles pfSense's internal interface-assignment
-    // table against config — this is what actually releases opt slot reservations
-    // so opt1 is available again for the next deploy.
-    if (function_exists('interfaces_configure')) {
-        @interfaces_configure();
-        $nuke_log[] = "Interface subsystem reconciled (opt slots released)";
-    }
-    if (function_exists('filter_configure_sync')) {
-        filter_configure_sync();
-    } elseif (function_exists('filter_configure')) {
-        filter_configure();
-    }
-
-    $savemsg    = "DEV NUKE complete — " . count($nuke_log) . " item(s) removed. pfSense config saved and filter reloaded.";
-    $nuke_steps = $nuke_log;
-}
-
 // === 6.B. Form Submission (POST) & Input Parsing ===
 $new_opt = '';
 
@@ -785,7 +640,7 @@ if ($_POST && isset($_POST['deploy_all'])) {
     $savemsg  = "Deployment Complete! Interface {$tun_iface} created. IPv4: {$wg_ip}/{$wg_mask}{$v6_info}. Routing and NAT applied.{$ospf_msg}";
 
     // ── Success — Post-Redirect-Get so a reload doesn't re-deploy ─
-    // The rc.restart_webgui and any WS server start run in a shutdown
+    // The rc.restart_webgui runs in a shutdown
     // hook below, AFTER the response has been flushed to the browser —
     // eliminates the perceived spinner-lockup.
     wgx_deploy_end:
@@ -890,56 +745,6 @@ if (isset($savemsg)) {
     }
 }
 ?>
-
-<?php
-// === [DEV-ONLY] Nuke result display — only shown when WGX_DEV_MODE is active ===
-if (defined('WGX_DEV_MODE') && WGX_DEV_MODE && isset($nuke_steps) && !empty($nuke_steps)): ?>
-    <div class="panel panel-danger" style="margin-bottom:10px;">
-    <div class="panel-heading">
-    <h3 class="panel-title"><i class="fa fa-bomb"></i> DEV NUKE — Actions Taken</h3>
-    </div>
-    <div class="panel-body" style="padding:8px 15px;">
-    <ul class="list-unstyled" style="margin:0; font-family:monospace; font-size:12px;">
-    <?php foreach ($nuke_steps as $step): ?>
-    <li><i class="fa fa-check text-danger"></i> <?= htmlspecialchars($step) ?></li>
-    <?php endforeach; ?>
-    </ul>
-    </div>
-    </div>
-    <?php endif; ?>
-
-    <?php if (defined('WGX_DEV_MODE') && WGX_DEV_MODE): ?>
-    <div class="panel panel-default" style="border-color:#c0392b; margin-bottom:15px;">
-    <div class="panel-heading" style="background:#c0392b; color:#fff; cursor:pointer;"
-    onclick="document.getElementById('nukeBody').style.display =
-    document.getElementById('nukeBody').style.display === 'none' ? '' : 'none';">
-    <h3 class="panel-title" style="color:#fff;">
-    <i class="fa fa-bomb"></i>&nbsp; DEV ONLY — Full Reset
-    <small style="opacity:.75; margin-left:8px;">(click to expand &mdash; remove before submission)</small>
-    </h3>
-    </div>
-    <div id="nukeBody" style="display:none;">
-    <div class="panel-body" style="background:#fff5f5;">
-    <p class="text-danger" style="margin-bottom:10px;">
-    <i class="fa fa-exclamation-triangle"></i>
-    <strong>Destroys every WGX tunnel, all peers, all WGX firewall rules, and all WGX NAT rules.</strong>
-    Live kernel interfaces are torn down immediately. Use this to start completely fresh.
-    </p>
-    <form action="vpn_wg_setup.php" method="post" id="nukeForm">
-    <button type="button" class="btn btn-danger btn-sm"
-    onclick="if(confirm('NUKE everything? This removes all WGX tunnels, peers, firewall and NAT rules and cannot be undone.')){document.getElementById('nukeForm').submit();}">
-    <i class="fa fa-bomb icon-embed-btn"></i> Nuke All Tunnels &amp; Rules
-    </button>
-    <span class="text-muted" style="margin-left:12px; font-size:12px;">
-    Removes all <code>tun_wgN</code> interfaces, associated <code>optN</code> mappings,
-WGX firewall rules, WGX NAT rules, and all peers.
-</span>
-<input type="hidden" name="nuke_all" value="1">
-</form>
-</div>
-</div>
-</div>
-<?php endif; // WGX_DEV_MODE ?>
 
 <div class="panel panel-default">
 <div class="panel-heading">
@@ -1083,16 +888,16 @@ Requires the pfSense FRR package to be installed.
         function wgxSetStep(id, state, detail) {
             var li = document.querySelector('#wgxStepList li[data-id="' + id + '"]');
             if (!li) {
-                // WS-only steps are not in the initial list — append them.
-                var wsLabels = {
+                // Not every step is in the initial list — append those that are not.
+                var extraLabels = {
                     commit: 'Final Configuration Commit'
                 };
-                if (!wsLabels[id]) { return; }
+                if (!extraLabels[id]) { return; }
                 li = document.createElement('li');
                 li.dataset.id = id;
                 li.className  = 'wgx-step wgx-pending';
                 li.innerHTML  = '<span class="wgx-icon"></span>' +
-                                '<span class="wgx-label">' + wsLabels[id] + '</span>' +
+                                '<span class="wgx-label">' + extraLabels[id] + '</span>' +
                                 '<span class="wgx-detail"></span>';
                 document.getElementById('wgxStepList').appendChild(li);
             }

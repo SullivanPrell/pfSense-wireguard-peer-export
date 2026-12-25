@@ -484,7 +484,7 @@ function wgx_ha_test_connection(array $ha): array
     // Probe 1 — authenticated exec_php echoes a nonce back.
     $nonce = bin2hex(random_bytes(8));
     $probe = wgx_ha_xmlrpc_exec($ip, $port, $user, $pass,
-        "$toreturn = 'wgx_pong_' . '{$nonce}';", $verify, 15);
+        "\$toreturn = 'wgx_pong_' . '{$nonce}';", $verify, 15);
     // $toreturn === 'wgx_pong_XX' is what we want. A stray '1' / '' is what
     // some pfSense builds send back on exec_php when the payload didn't set
     // $toreturn — but our probe now DOES set it, so this is really a legacy
@@ -555,16 +555,21 @@ function wgx_ha_build_payload(array $ha): array
         if (isset($wgx['config'][0]['ha_sync'])) {
             unset($wgx['config'][0]['ha_sync']);
         }
+        // Only one box may rotate, or the two end up with different keys.
+        if (isset($wgx['config'][0]['auto_cron'])) {
+            $wgx['config'][0]['auto_cron'] = 'false';
+        }
         $payload['wgexport'] = $wgx;
     }
     if (($ha['sync_fw_rules'] ?? 'true') === 'true') {
-        // Only WGX-managed firewall rules. Match on descr prefix; user's own
-        // custom rules stay untouched on both boxes.
+        // Only the per-peer access policy and over-quota rules. Match on descr
+        // prefix; user's own custom rules stay untouched on both boxes. "WGX:" is
+        // not included: that is the backup's rule that lets this box sync to it.
         $rules = config_get_path('filter/rule', []);
         $wgx_rules = [];
         foreach ((array)$rules as $r) {
             $d = (string)($r['descr'] ?? '');
-            if (stripos($d, 'WGX:') === 0 || stripos($d, 'WG Suite') === 0) {
+            if (stripos($d, 'Zero-Trust [') === 0 || stripos($d, 'WG Suite') === 0) {
                 $wgx_rules[] = $r;
             }
         }
@@ -630,10 +635,10 @@ try {
         if (!empty($rules) && !isset($rules[0])) { $rules = [$rules]; }
         $rules = array_values(array_filter((array)$rules, function($r) {
             $d = (string)($r['descr'] ?? '');
-            return !(stripos($d, 'WGX:') === 0 || stripos($d, 'WG Suite') === 0);
+            return !(stripos($d, 'Zero-Trust [') === 0 || stripos($d, 'WG Suite') === 0);
         }));
-        foreach ($payload['wgx_fw_rules'] as $r) { $rules[] = $r; }
-        config_set_path('filter/rule', $rules);
+        // First, as on the primary: they have to win over the tunnel's allow-all rule.
+        config_set_path('filter/rule', array_merge($payload['wgx_fw_rules'], $rules));
         $add('WGX firewall rules', true, count($payload['wgx_fw_rules']) . ' rule(s) synced');
     }
 
@@ -648,7 +653,7 @@ try {
     }
     $wg_ok = false;
     if (function_exists('wg_toggle_wireguard')) { @wg_toggle_wireguard(); $wg_ok = true; }
-    if (function_exists('wg_tunnel_sync'))       { @wg_tunnel_sync();       $wg_ok = true; }
+    if (function_exists('wg_tunnel_sync'))       { @wg_tunnel_sync(array_column(config_get_path('installedpackages/wireguard/tunnels/item', []), 'name')); $wg_ok = true; }
     elseif (function_exists('wg_resync'))         { @wg_resync();            $wg_ok = true; }
     $add('WireGuard resync', $wg_ok, $wg_ok ? 'kernel state reconciled' : 'no reload function available on backup');
 
@@ -1039,6 +1044,81 @@ function wgx_get_config_array($type): array
         $data = [$data];
     }
     return $data;
+}
+
+/** Name (opt1, ...) of the enabled pfSense interface a tunnel is assigned to, or "". */
+function wgx_tunnel_iface(string $tun_name): string
+{
+    foreach (config_get_path("interfaces", []) as $opt => $if) {
+        if (($if["if"] ?? "") === $tun_name && isset($if["enable"])) {
+            return (string) $opt;
+        }
+    }
+    return "";
+}
+
+/**
+ * Firewall rules that hold a peer to its tier. Order matters: the first match wins.
+ *
+ * Subnets and aliases go in "address". pfSense reads "network" as an interface
+ * name, and silently drops a rule whose "network" holds a subnet.
+ */
+function wgx_tier_rules(string $tier, string $target, string $iface, string $descr, array $rows): array
+{
+    $rules = [];
+    foreach ($rows as $row) {
+        $v6 = is_ipaddrv6($row["address"]);
+        $src = $row["address"] . ((int) $row["mask"] === ($v6 ? 128 : 32) ? "" : "/" . $row["mask"]);
+        $rule = fn(string $type, array $dst, string $what): array => [
+            "type" => $type,
+            "interface" => $iface,
+            "ipprotocol" => $v6 ? "inet6" : "inet",
+            "protocol" => "any",
+            "source" => ["address" => $src],
+            "destination" => $dst,
+            "descr" => $what,
+            "created" => make_config_revision_entry(),
+        ];
+
+        if ($tier === "internet_only") {
+            foreach ($v6 ? ["fc00::/7"] : ["192.168.0.0/16", "172.16.0.0/12", "10.0.0.0/8"] as $net) {
+                $rules[] = $rule("block", ["address" => $net], "Zero-Trust [BYOD]: Block {$descr} from internal LAN ({$net})");
+            }
+            // Internal networks on public addresses, which is normal for IPv6.
+            foreach (array_keys(config_get_path("interfaces", [])) as $if) {
+                if ($if !== "wan") {
+                    $rules[] = $rule("block", ["network" => $if], "Zero-Trust [BYOD]: Block {$descr} from internal LAN ({$if})");
+                }
+            }
+        } elseif ($tier === "vendor") {
+            // pf rejects the whole ruleset if a rule mixes address families.
+            $host = explode("/", $target)[0];
+            if (!is_ipaddr($host) || is_ipaddrv6($host) === $v6) {
+                $rules[] = $rule("pass", ["address" => $target], "Zero-Trust [Vendor]: Allow {$descr} to target {$target}");
+            }
+            $rules[] = $rule("block", ["any" => true], "Zero-Trust [Vendor]: Default Deny for {$descr}");
+        }
+    }
+    return $rules;
+}
+
+/** Drop a peer's tier rules. Returns true if the caller has to save and reload. */
+function wgx_drop_tier_rules(array $peer): bool
+{
+    $rows = $peer["allowedips"]["row"] ?? [];
+    $ips = array_column(isset($rows["address"]) ? [$rows] : $rows, "address");
+    $iface = wgx_tunnel_iface($peer["tun"] ?? "");
+    $rules = config_get_path("filter/rule", []);
+    $kept = array_filter($rules, fn($r) => !(
+        strpos($r["descr"] ?? "", "Zero-Trust [") === 0 &&
+        ($r["interface"] ?? "") === $iface &&
+        in_array(explode("/", $r["source"]["address"] ?? "")[0], $ips, true)
+    ));
+    if (count($kept) === count($rules)) {
+        return false;
+    }
+    config_set_path("filter/rule", array_values($kept));
+    return true;
 }
 
 function wgx_valid_tunnel_names()
@@ -1822,16 +1902,102 @@ function wgx_allocate_ipv6($tun_name, $tun_base_ip, $prefix_len)
         $candidate_bin[15] = chr($i & 0xff);
         $candidate = inet_ntop($candidate_bin);
         if ($candidate !== false && !isset($used[$candidate])) {
-            return $candidate . "/" . $prefix_len;
+            // One host, as for IPv4: the tunnel's prefix would route the whole subnet to it.
+            return $candidate . "/128";
         }
     }
     return null;
 }
 
-function wgx_check_ip_conflicts($tun_name, array $proposed_ips)
+/** Turn "10.0.0.2, fd00::2/128" into allowedips rows. Returns [] if any part is invalid. */
+function wgx_parse_ips(string $list): array
+{
+    $rows = [];
+    foreach (array_filter(array_map("trim", explode(",", $list))) as $ip) {
+        [$addr, $mask] = array_map("trim", explode("/", $ip, 2)) + [1 => null];
+        $max = is_ipaddrv6($addr) ? 128 : 32;
+        $mask ??= (string) $max;
+        if (!is_ipaddr($addr) || !ctype_digit($mask) || (int) $mask > $max) {
+            return [];
+        }
+        $rows[] = ["address" => $addr, "mask" => (string) (int) $mask, "descr" => ""];
+    }
+    return $rows;
+}
+
+/**
+ * Add imported peers to a tunnel, under the same rules as Add Peer.
+ *
+ * @param array $candidates Peer records with "descr", keys and "allowedips"
+ * @return array [number added, reasons the others were refused]
+ */
+function wgx_import_peers(string $tun, array $candidates): array
+{
+    $limit = 0;
+    foreach (wgx_get_config_array("tunnel") as $t) {
+        if (($t["name"] ?? "") === $tun) {
+            $limit = (int) ($t["wgx_peer_limit"] ?? 0);
+        }
+    }
+
+    $a_peers = wgx_get_config_array("peer");
+    $added = 0;
+    $refused = [];
+    $rules_dropped = false;
+    foreach ($candidates as $new) {
+        $new["descr"] = substr(preg_replace('/[\x00-\x1F\x7F]/', "", $new["descr"]), 0, 128);
+        $on_tunnel = array_filter($a_peers, fn($p) => ($p["tun"] ?? "") === $tun);
+        $enabled = array_filter($on_tunnel, fn($p) => ($p["enabled"] ?? "no") === "yes");
+
+        if (empty($new["allowedips"]["row"])) {
+            $why = "invalid IP address";
+        } elseif (!wgx_key_valid($new["publickey"]) || ($new["presharedkey"] !== "" && !wgx_key_valid($new["presharedkey"]))) {
+            $why = "invalid or missing key";
+        } elseif (in_array($new["publickey"], array_column($on_tunnel, "publickey"), true)) {
+            $why = "its public key is already on this tunnel";
+        } elseif ($limit > 0 && count($enabled) >= $limit) {
+            $why = "the tunnel's limit of {$limit} peers is reached";
+        } else {
+            $why = implode("; ", wgx_check_ip_conflicts($tun, $new["allowedips"]["row"], $a_peers));
+        }
+        if ($why !== "") {
+            $refused[] = "{$new["descr"]}: {$why}";
+            continue;
+        }
+
+        $new += [
+            "enabled" => "yes",
+            "tun" => $tun,
+            "dynamic" => "yes",
+            "endpoint" => "",
+            "port" => "",
+            "keepalive" => "25",
+            "persistentkeepalive" => "25", // the one the WireGuard package reads
+        ];
+        $rules_dropped = wgx_drop_tier_rules($new) || $rules_dropped;
+        $a_peers[] = $new;
+        $added++;
+    }
+
+    if ($added > 0) {
+        config_set_path("installedpackages/wireguard/peers/item", $a_peers);
+        write_config("WG Suite: Imported {$added} peer(s) on tunnel '{$tun}'");
+        wgx_audit_log("Imported {$added} peer(s) on tunnel {$tun}");
+        if ($rules_dropped) {
+            filter_configure();
+        }
+        sync_package("wireguard");
+        wgx_kernel_sync([$tun]);
+        wgx_ha_maybe_sync();
+    }
+    return [$added, $refused];
+}
+
+/** @param array|null $peers Peers to check against, by default the saved ones */
+function wgx_check_ip_conflicts($tun_name, array $proposed_ips, ?array $peers = null)
 {
     $conflicts = [];
-    foreach (wgx_get_config_array("peer") as $p) {
+    foreach ($peers ?? wgx_get_config_array("peer") as $p) {
         if (!is_array($p) || ($p["tun"] ?? "") !== $tun_name) {
             continue;
         }
@@ -1865,82 +2031,6 @@ function wgx_check_ip_conflicts($tun_name, array $proposed_ips)
         }
     }
     return $conflicts;
-}
-
-// === 3.F. CLI Background Worker (Cron Auto-Rotation) ===
-if (php_sapi_name() === "cli" || empty($_SERVER["REMOTE_ADDR"])) {
-    global $argv;
-    if (isset($argv[1]) && $argv[1] === "cron_rotate") {
-        $a_peers = wgx_get_config_array("peer");
-        $changed = false;
-        foreach ($a_peers as $idx => &$p) {
-            if (
-                !empty($p["wgx_autorotate"]) &&
-                (int) $p["wgx_autorotate"] > 0
-            ) {
-                $created = (int) ($p["key_created"] ?? time());
-                $interval_seconds = (int) $p["wgx_autorotate"] * 86400;
-                $time_until_rotation = ($created + $interval_seconds) - time();
-
-                // Rotation warning — send once when within 7 days of scheduled rotation
-                if ($time_until_rotation > 0 && $time_until_rotation <= 604800 && empty($p["wgx_rotation_warned"])) {
-                    $p["wgx_rotation_warned"] = "1";
-                    $changed = true;
-                    $warn_days = max(1, (int)round($time_until_rotation / 86400));
-                    syslog(LOG_NOTICE, "WG Suite: Key rotation due in {$warn_days} day(s) for peer '{$p["descr"]}'");
-                    if (!function_exists('send_smtp_message')) {
-                        @include_once('/etc/inc/notify.inc');
-                    }
-                    if (function_exists('send_smtp_message') &&
-                        !empty(config_get_path('notifications/smtp/ipaddress'))) {
-                        @send_smtp_message(
-                            "WG Suite Automated Notice\n\nKey rotation is due in approximately {$warn_days} day(s) for peer '{$p["descr"]}'.\n\nWG Suite will rotate the keys automatically on the scheduled date. The peer will receive a new configuration — ensure they are set up to receive updates.\n",
-                                           "WG Suite: Key rotation due soon for '{$p["descr"]}'"
-                        );
-                        }
-                }
-
-                if (time() - $created >= $interval_seconds) {
-                    $pair = wgx_gen_keypair($wg_bin);
-                    if (!empty($pair["pub"])) {
-                        $p["publickey"] = $pair["pub"];
-                        $p["privatekey"] = $pair["priv"];
-                        $p["key_created"] = time();
-                        unset($p["wgx_rotation_warned"]); // reset for next cycle
-                        $changed = true;
-                        wgx_record_config_snapshot($pair["pub"], 'Auto-rotate', [
-                            'tunnel'     => $p["tun"] ?? '',
-                            'new_pubkey' => substr($pair["pub"], 0, 12) . '…',
-                        ]);
-                        syslog(
-                            LOG_NOTICE,
-                            "WGX Auto-Rotate: Rotated keys for peer {$p["descr"]}"
-                        );
-                    }
-                }
-            }
-        }
-        if ($changed) {
-            global $config;
-            if (function_exists("config_set_path")) {
-                config_set_path(
-                    "installedpackages/wireguard/peers/item",
-                    $a_peers
-                );
-            } else {
-                $config["installedpackages"]["wireguard"]["peers"]["item"] = $a_peers;
-            }
-            write_config("WG Suite: Scheduled Auto-Rotation of Peer Keys");
-            sync_package("wireguard");
-            @include_once "/usr/local/pkg/wireguard/includes/wg_globals.inc";
-            @include_once "/usr/local/pkg/wireguard/includes/wg.inc";
-            @include_once "/usr/local/pkg/wireguard/includes/wg_service.inc";
-            if (function_exists("setup_wg")) {
-                setup_wg();
-            }
-        }
-        exit(0);
-    }
 }
 
 // =========================================================================
@@ -2059,8 +2149,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 exit();
             }
 
-            $old_settings = wgx_load_settings();
-            $settings = [];
+            // Start from what is stored: this form does not carry every setting.
+            $settings = wgx_load_settings();
             $settings["enforce_psk"] =
                 isset($_POST["enforce_psk"]) && $_POST["enforce_psk"] === "true"
                 ? "true"
@@ -2126,30 +2216,6 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                     }
                 }
                 $settings["webhook_events"] = implode(",", $wh_events) ?: "expiry,rotation,quota";
-
-                // === WebSocket Transport global defaults ===
-            $settings["ws_default_remote_port"] = (int)($_POST["ws_default_remote_port"] ?? 443);
-            $settings["ws_default_path"]        = trim($_POST["ws_default_path"] ?? "/tunnel");
-            $settings["ws_default_tls"]         =
-                isset($_POST["ws_default_tls"]) && $_POST["ws_default_tls"] === "true"
-                ? "true" : "false";
-            $settings["ws_default_reconnect"]   = max(1, (int)($_POST["ws_default_reconnect"] ?? 5));
-            $settings["ws_default_hs_timeout"]  = max(5, (int)($_POST["ws_default_hs_timeout"] ?? 10));
-            // Sanitise path: strip CR/LF, enforce leading slash
-            $settings["ws_default_path"] = str_replace(["\r", "\n"], "", $settings["ws_default_path"]);
-            if ($settings["ws_default_path"] === "" || $settings["ws_default_path"][0] !== "/") {
-                $settings["ws_default_path"] = "/tunnel";
-            }
-
-            install_cron_job(
-                "/usr/local/bin/php /usr/local/www/wgx/vpn_wg_export.php cron_rotate",
-                $settings["auto_cron"] === "true",
-                "0",
-                "3",
-                "*",
-                "*",
-                "*"
-            );
 
             wgx_save_settings($settings);
             syslog(LOG_NOTICE, "WGX Export Tool: Global Settings saved.");
@@ -2333,12 +2399,12 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 if (($r["interface"] ?? "") !== "wan") { continue; }
                 if ((string)($r["destination"]["port"] ?? "") !== (string)$port) { continue; }
                 // Is the source the same?
-                $r_src = $bits !== null
-                       ? (string)($r["source"]["network"] ?? ($r["source"]["address"] ?? ""))
-                       : (string)($r["source"]["address"] ?? "");
+                // Rules written up to 2.0.0 hold a subnet in "network", which pfSense ignores.
+                $r_src = (string)($r["source"]["address"] ?? ($r["source"]["network"] ?? ""));
                 if ($r_src === $target_src) {
                     $found_at  = $i;
-                    $identical = ($r["descr"] ?? "") === $target_descr
+                    $identical = isset($r["source"]["address"])
+                              && ($r["descr"] ?? "") === $target_descr
                               && ($r["type"] ?? "") === "pass";
                     break;
                 }
@@ -2348,15 +2414,12 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 $steps[] = ["label" => "Firewall rule", "ok" => true,
                             "msg"   => "Rule already present — no changes needed."];
             } else {
-                $source = $bits !== null
-                        ? ["network" => "{$addr}/{$bits}"]
-                        : ["address" => $addr];
                 $new_rule = [
                     "type"        => "pass",
                     "interface"   => "wan",
                     "ipprotocol"  => $is_v6 ? "inet6" : "inet",
                     "protocol"    => "tcp",
-                    "source"      => $source,
+                    "source"      => ["address" => $target_src],
                     "destination" => [
                         "network" => "(self)",
                         "port"    => (string)$port,
@@ -2480,6 +2543,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 wgx_wg_exec($wg_bin, ["set", $tun, "peer", $pubkey, "remove"]);
             }
 
+            $rules_dropped = wgx_drop_tier_rules($a_peers[$idx]);
             unset($a_peers[$idx]);
             $a_peers = array_values($a_peers);
 
@@ -2495,6 +2559,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
 
             write_config("WG Suite: Permanently deleted peer '{$del_descr}'");
             wgx_audit_log("Permanently deleted peer '{$del_descr}' (pubkey " . substr($pubkey, 0, 12) . "...)");
+            if ($rules_dropped) {
+                filter_configure();
+            }
             sync_package("wireguard");
 
             @include_once "/usr/local/pkg/wireguard/includes/wg_globals.inc";
@@ -2637,13 +2704,17 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
             }
 
             // Clean up the WGX-managed outbound NAT rule for this tunnel
-            $nat_tag = "WGX: Auto-created outbound NAT for {$tun_name}";
+            // Compared whole: as a prefix, "tun_wg1" would also match "tun_wg10".
+            $nat_tags = [
+                "WGX Auto-NAT for {$tun_name}",
+                "WG Auto Setup: Outbound NAT for " . ($a_tunnels[$tun_idx]["descr"] ?? ""),
+            ];
             $nat_rules = config_get_path("nat/outbound/rule", []);
             $nat_removed = 0;
             if (is_array($nat_rules) && !empty($nat_rules)) {
                 $nat_keep = [];
                 foreach ($nat_rules as $nr) {
-                    if (is_array($nr) && stripos((string)($nr["descr"] ?? ""), $nat_tag) === 0) {
+                    if (is_array($nr) && in_array($nr["descr"] ?? "", $nat_tags, true)) {
                         $nat_removed++;
                         continue;
                     }
@@ -2742,6 +2813,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
             }
             $a_peers = wgx_get_config_array("peer");
             $affected_tuns = [];
+            $rules_dropped = false;
             foreach ($idxs as $i) {
                 if (!isset($a_peers[$i])) {
                     continue;
@@ -2758,6 +2830,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                             "remove",
                         ]);
                     }
+                    $rules_dropped = wgx_drop_tier_rules($a_peers[$i]) || $rules_dropped;
                     unset($a_peers[$i]);
                     if ($tun) {
                         $affected_tuns[$tun] = true;
@@ -2769,6 +2842,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                     }
                 } elseif ($sub === "disable") {
                     $a_peers[$i]["enabled"] = "no";
+                    unset($a_peers[$i]["wgx_sched_off"]); // or its schedule would re-enable it
                     // Kick the peer out of the kernel immediately — a config
                     // flag alone does not terminate the live session.
                     if (!empty($tun) && !empty($pubkey)) {
@@ -2815,6 +2889,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 "WG Suite: Bulk action '{$sub}' on " . count($idxs) . " peer(s)"
             );
             wgx_audit_log("Bulk action '{$sub}' applied to " . count($idxs) . " peer(s)");
+            if ($rules_dropped) {
+                filter_configure();
+            }
             sync_package("wireguard");
             wgx_kernel_sync(array_keys($affected_tuns));
             ob_end_clean();
@@ -2861,6 +2938,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                     ($p["tun"] ?? "") === $tun
                 ) {
                     $p["enabled"] = "no";
+                    unset($p["wgx_sched_off"]); // or its schedule would re-enable it
                 }
             }
 
@@ -2885,20 +2963,19 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 "success" => true,
                 "message" => "Peer connection dropped and disabled.",
             ]);
+            wgx_ha_maybe_sync();
             exit();
         }
 
         // === 4.I. POST: rotate_keys ===
         if ($_POST["action"] === "ping_peer") {
             if (!csrf_check(false)) { ob_end_clean(); header("Content-Type: application/json"); echo json_encode(["success"=>false,"message"=>"CSRF failed"]); exit(); }
-            $ping_ip = trim($_POST["peer_ip"] ?? "");
-            if (empty($ping_ip) || !is_ipaddr($ping_ip)) {
+            $ping_ip = explode("/", trim($_POST["peer_ip"] ?? ""))[0];
+            if (!is_ipaddr($ping_ip)) {
                 ob_end_clean(); header("Content-Type: application/json");
                 echo json_encode(["success"=>false,"message"=>"Invalid IP address."]);
                 exit();
             }
-            // Sanitise - only allow plain IPs, strip CIDR if present
-            $ping_ip = explode('/', $ping_ip)[0];
             $output = [];
             $ping_cmd = is_ipaddrv6($ping_ip) ? 'ping6' : 'ping';
             // FreeBSD ping's -W is in MILLISECONDS (Linux uses seconds);
@@ -3007,12 +3084,12 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
             $csvData = trim($_POST["csv_data"] ?? "");
             $tunName = trim($_POST["tun"] ?? "");
 
-            if (empty($csvData) || empty($tunName)) {
+            if (empty($csvData) || !in_array($tunName, wgx_valid_tunnel_names(), true)) {
                 ob_end_clean();
                 header("Content-Type: application/json");
                 echo json_encode([
                     "success" => false,
-                    "message" => "Missing data.",
+                    "message" => "Missing data or unknown tunnel.",
                 ]);
                 exit();
             }
@@ -3020,125 +3097,33 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
             // Clean Windows \r\n line endings which can corrupt IP parsing
             $csvData = str_replace(["\r\n", "\r"], "\n", $csvData);
             $lines = explode("\n", $csvData);
-            $processed = 0;
-            $a_peers = wgx_get_config_array("peer");
-
+            $candidates = [];
             foreach ($lines as $line) {
                 $cols = str_getcsv(trim($line));
                 if (count($cols) >= 2) {
-                    $descr = trim($cols[0]);
-                    $ip = trim($cols[1]);
-
-                    $ip_parts = explode("/", $ip);
-                    if (is_ipaddr($ip_parts[0])) {
-                        $pair = wgx_gen_keypair($wg_bin);
-                        $psk = wgx_gen_psk_key($wg_bin);
-
-                        if (!empty($pair["pub"])) {
-                            $new_peer = [
-                                "enabled" => "yes",
-                                "tun" => $tunName,
-                                "descr" => $descr,
-                                "dynamic" => "yes",
-                                "endpoint" => "",
-                                "port" => "",
-                                "keepalive" => "25",
-                                "publickey" => $pair["pub"],
-                                "privatekey" => $pair["priv"],
-                                "key_created" => time(),
-                                "presharedkey" => $psk,
-                                "allowedips" => [
-                                    "row" => [
-                                        [
-                                            "address" => $ip_parts[0],
-                                            "mask" => "32",
-                                            "descr" => "",
-                                        ],
-                                    ],
-                                ],
-                            ];
-                            $a_peers[] = $new_peer;
-                            $processed++;
-
-                            // === INSTANT KERNEL INJECTION (MIRRORING ADD_PEER) ===
-                            $wg_args = ["set", $tunName, "peer", $pair["pub"]];
-                            if (!empty($psk)) {
-                                $tmp_psk = tempnam(
-                                    sys_get_temp_dir(),
-                                    "wg_psk_"
-                                );
-                                file_put_contents($tmp_psk, $psk);
-                                chmod($tmp_psk, 0600);
-                                $wg_args[] = "preshared-key";
-                                $wg_args[] = $tmp_psk;
-                            }
-                            $wg_args[] = "persistent-keepalive";
-                            $wg_args[] = "25";
-                            $wg_args[] = "allowed-ips";
-                            $wg_args[] = $ip_parts[0] . "/32";
-
-                            wgx_wg_exec($wg_bin, $wg_args);
-                            if (isset($tmp_psk)) {
-                                @unlink($tmp_psk);
-                            }
-                        }
-                    }
+                    $pair = wgx_gen_keypair($wg_bin);
+                    $candidates[] = [
+                        "descr" => trim($cols[0]),
+                        "publickey" => $pair["pub"] ?? "",
+                        "privatekey" => $pair["priv"] ?? "",
+                        "key_created" => time(),
+                        "presharedkey" => wgx_gen_psk_key($wg_bin),
+                        // One host per line, whatever prefix it was written with.
+                        "allowedips" => ["row" => wgx_parse_ips(explode("/", $cols[1])[0])],
+                    ];
                 }
             }
-
-            if ($processed > 0) {
-                global $config;
-                if (function_exists("config_set_path")) {
-                    config_set_path(
-                        "installedpackages/wireguard/peers/item",
-                        $a_peers
-                    );
-                } else {
-                    if (
-                        !isset(
-                            $config["installedpackages"]["wireguard"]["peers"]["item"]
-                        )
-                    ) {
-                        $config["installedpackages"]["wireguard"]["peers"]["item"] = [];
-                    }
-                    $config["installedpackages"]["wireguard"]["peers"]["item"] = $a_peers;
-                }
-
-                write_config(
-                    "WG Export Tool: Provisioned {$processed} peers on tunnel '{$tunName}'"
-                );
-                $operator = $_SESSION["Username"] ?? "unknown";
-                syslog(
-                    LOG_NOTICE,
-                    "WireGuard Export Tool: {$processed} peers provisioned on '{$tunName}' by {$operator}"
-                );
-
-                sync_package("wireguard");
-                @include_once "/usr/local/pkg/wireguard/includes/wg_globals.inc";
-                @include_once "/usr/local/pkg/wireguard/includes/wg.inc";
-                @include_once "/usr/local/pkg/wireguard/includes/wg_service.inc";
-
-                if (function_exists("wg_resync")) {
-                    wg_resync($tun_name, true);
-                } elseif (function_exists("setup_wg")) {
-                    setup_wg();
-                }
-                if (function_exists("clear_subsystem_dirty")) {
-                    clear_subsystem_dirty("wireguard");
-                }
-                @unlink("/tmp/wireguard.dirty");
-            }
+            [$added, $refused] = wgx_import_peers($tunName, $candidates);
 
             ob_end_clean();
             header("Content-Type: application/json");
             echo json_encode([
-                "success" => true,
-                "message" => "Provisioned {$processed} peers successfully.",
+                "success" => $added > 0,
+                "message" => "Provisioned {$added} peers."
+                    . ($refused ? "\n\nSkipped:\n" . implode("\n", $refused) : ""),
             ]);
             exit();
         }
-
-        // === 4.K.5 POST: email_ws_bundle — email the WS peer bundle as attachment ===
 
         // === 4.L. POST: email_peer ===
         if ($_POST["action"] === "email_peer") {
@@ -3318,36 +3303,35 @@ Here is your WireGuard VPN configuration for: {$peer_name}
             $schedule = trim($_POST["schedule"] ?? "always");
             $sched_date_from = trim($_POST["sched_date_from"] ?? "");
             $sched_date_to   = trim($_POST["sched_date_to"]   ?? "");
-            if (
-                !in_array(
-                    $schedule,
-                    [
-                        "always",
-                        "weekdays",
-                        "weekends",
-                        "business_hours",
-                        "nights",
-                    ],
-                    true
-                )
-            ) {
-                $schedule = "always";
+            // Refuse a schedule that cannot be enforced rather than saving the peer
+            // as always on. "business", "weekend" and "date_range" are what the form sends.
+            $sched_error = "";
+            if (!in_array($schedule, ["always", "business", "business_hours", "weekend", "weekends", "weekdays", "nights", "date_range"], true)) {
+                $sched_error = "Unknown access schedule.";
+            } elseif ($schedule === "date_range") {
+                foreach ([$sched_date_from, $sched_date_to] as $d) {
+                    if ($d !== "" && (!preg_match('/^(\d{4})-(\d\d)-(\d\d)$/D', $d, $m) || !checkdate((int) $m[2], (int) $m[3], (int) $m[1]))) {
+                        $sched_error = "Schedule dates must be valid and in YYYY-MM-DD format.";
+                    }
+                }
+                if ($sched_date_from . $sched_date_to === "") {
+                    $sched_error = "A date range needs a start or an end date.";
+                } elseif ($sched_date_to !== "" && $sched_date_from > $sched_date_to) {
+                    $sched_error = "The schedule ends before it starts.";
+                }
+            }
+            if ($sched_error !== "") {
+                ob_end_clean();
+                header("Content-Type: application/json");
+                echo json_encode(["success" => false, "message" => $sched_error]);
+                exit();
             }
             $expiry_days = (int) ($_POST["expiry"] ?? 0);
             $peer_quota_exempt =
                 ($_POST["quota_exempt"] ?? "1") === "1" ? "1" : "0";
             $peer_quota_limit = (int) ($_POST["quota_limit_gb"] ?? 0);
             $peer_tier = trim($_POST["tier"] ?? "admin");
-            $peer_target = trim($_POST["target"] ?? "");
-            if (!empty($peer_target) && !is_subnet($peer_target)) {
-                ob_end_clean();
-                header("Content-Type: application/json");
-                echo json_encode([
-                    "success" => false,
-                    "message" => "Invalid target subnet format.",
-                ]);
-                exit();
-            }
+            $peer_target = $peer_tier === "vendor" ? trim($_POST["target"] ?? "") : "";
             $peer_autorotate = (int) ($_POST["autorotate"] ?? 0);
 
             if (!in_array($tun_name, $valid_tunnels, true)) {
@@ -3359,6 +3343,25 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                 ]);
                 exit();
             }
+
+            // Refuse a restricted tier that could not be enforced: the peer would
+            // otherwise be saved with full access.
+            $tun_iface = wgx_tunnel_iface($tun_name);
+            $tier_error = "";
+            if (!in_array($peer_tier, ["admin", "internet_only", "vendor"], true)) {
+                $tier_error = "Unknown access policy.";
+            } elseif ($peer_tier === "vendor" && !is_subnet($peer_target) && !is_ipaddroralias($peer_target)) {
+                $tier_error = "Vendor access needs an Allowed Target: an IP, a subnet or a pfSense alias.";
+            } elseif ($peer_tier !== "admin" && $tun_iface === "") {
+                $tier_error = "Tunnel {$tun_name} is not assigned to an enabled interface, so pfSense cannot filter this peer. Assign it at Interfaces > Assignments, or use the Admin policy.";
+            }
+            if ($tier_error !== "") {
+                ob_end_clean();
+                header("Content-Type: application/json");
+                echo json_encode(["success" => false, "message" => $tier_error]);
+                exit();
+            }
+
             if (!preg_match('/^[A-Za-z0-9+\/]{43}=$/', $publickey)) {
                 ob_end_clean();
                 header("Content-Type: application/json");
@@ -3390,40 +3393,13 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                 exit();
             }
 
-            $assigned_ips = array_filter(
-                array_map("trim", explode(",", $assigned_raw))
-            );
-            $allowedips_array = [];
-            foreach ($assigned_ips as $assigned) {
-                if (strpos($assigned, "/") !== false) {
-                    $parts = explode("/", $assigned, 2);
-                    $addr = trim($parts[0]);
-                    $mask = (string) (int) trim($parts[1]);
-                } else {
-                    $addr = $assigned;
-                    $mask = "32";
-                }
-                if (!is_ipaddr($addr) || (int) $mask < 0 || (int) $mask > 128) {
-                    ob_end_clean();
-                    header("Content-Type: application/json");
-                    echo json_encode([
-                        "success" => false,
-                        "message" => "Invalid IP address or mask: {$assigned}",
-                    ]);
-                    exit();
-                }
-                $allowedips_array[] = [
-                    "address" => $addr,
-                    "mask" => $mask,
-                    "descr" => "",
-                ];
-            }
+            $allowedips_array = wgx_parse_ips($assigned_raw);
             if (empty($allowedips_array)) {
                 ob_end_clean();
                 header("Content-Type: application/json");
                 echo json_encode([
                     "success" => false,
-                    "message" => "At least one Assigned IP is required.",
+                    "message" => "Assigned IP must be one or more valid addresses, separated by commas: {$assigned_raw}",
                 ]);
                 exit();
             }
@@ -3740,97 +3716,14 @@ Here is your WireGuard VPN configuration for: {$peer_name}
             }
 
             // === ENTERPRISE ZERO-TRUST FIREWALL ENGINE ===
-            if ($peer_tier !== "admin") {
-                if (
-                    !isset($config["filter"]["rule"]) ||
-                    !is_array($config["filter"]["rule"])
-                ) {
-                    $config["filter"]["rule"] = [];
-                } elseif (
-                    !empty($config["filter"]["rule"]) &&
-                    !isset($config["filter"]["rule"][0])
-                ) {
-                    $config["filter"]["rule"] = [$config["filter"]["rule"]];
-                }
-
-                $tun_iface = "";
-                if (
-                    isset($config["interfaces"]) &&
-                    is_array($config["interfaces"])
-                ) {
-                    foreach ($config["interfaces"] as $opt => $if_data) {
-                        if (($if_data["if"] ?? "") === $tun_name) {
-                            $tun_iface = $opt;
-                            break;
-                        }
-                    }
-                }
-
-                if (!empty($tun_iface)) {
-                    $new_zt_rules = [];
-                    foreach ($allowedips_array as $assigned) {
-                        $peer_ip = $assigned["address"];
-
-                        if ($peer_tier === "internet_only") {
-                            // Rule: Block RFC1918 Private Address Space
-                            $rfc1918 = [
-                                "192.168.0.0/16",
-                                "172.16.0.0/12",
-                                "10.0.0.0/8",
-                            ];
-                            foreach ($rfc1918 as $net) {
-                                $new_zt_rules[] = [
-                                    "type" => "block",
-                                    "interface" => $tun_iface,
-                                    "ipprotocol" => "inet",
-                                    "protocol" => "any",
-                                    "source" => ["address" => $peer_ip],
-                                    "destination" => ["network" => $net],
-                                    "descr" => "Zero-Trust [BYOD]: Block {$descr} from internal LAN ({$net})",
-                                    "created" => make_config_revision_entry(),
-                                ];
-                            }
-                        } elseif (
-                            $peer_tier === "vendor" &&
-                            !empty($peer_target)
-                        ) {
-                            // Rule 1: Explicit Pass to Target (Evaluates before block)
-                            $new_zt_rules[] = [
-                                "type" => "pass",
-                                "interface" => $tun_iface,
-                                "ipprotocol" => "inet",
-                                "protocol" => "any",
-                                "source" => ["address" => $peer_ip],
-                                "destination" => ["network" => $peer_target],
-                                "descr" => "Zero-Trust [Vendor]: Allow {$descr} to target {$peer_target}",
-                                "created" => make_config_revision_entry(),
-                            ];
-
-                            // Rule 2: Default Deny (Block All)
-                            $new_zt_rules[] = [
-                                "type" => "block",
-                                "interface" => $tun_iface,
-                                "ipprotocol" => "inet",
-                                "protocol" => "any",
-                                "source" => ["address" => $peer_ip],
-                                "destination" => ["any" => true],
-                                "descr" => "Zero-Trust [Vendor]: Default Deny for {$descr}",
-                                "created" => make_config_revision_entry(),
-                            ];
-                        }
-                    }
-                    if (!empty($new_zt_rules)) {
-                        // Prepend the new Zero-Trust rules to the top of the list so they evaluate first
-                        $config["filter"]["rule"] = array_merge(
-                            $new_zt_rules,
-                            $config["filter"]["rule"]
-                        );
-                        write_config(
-                            "WGX: Auto-deployed Zero-Trust firewall policies for {$descr}"
-                        );
-                        filter_configure();
-                    }
-                }
+            // The address may still carry rules from a peer removed outside WG Suite.
+            $rules_dropped = wgx_drop_tier_rules($new_peer);
+            $new_zt_rules = wgx_tier_rules($peer_tier, $peer_target, $tun_iface, $descr, $allowedips_array);
+            if ($rules_dropped || !empty($new_zt_rules)) {
+                // Prepend, so they are evaluated before the tunnel's allow-all rule.
+                config_set_path("filter/rule", array_merge($new_zt_rules, config_get_path("filter/rule", [])));
+                write_config("WGX: Auto-deployed Zero-Trust firewall policies for {$descr}");
+                filter_configure();
             }
             // ===============================================
 
@@ -3983,9 +3876,8 @@ Here is your WireGuard VPN configuration for: {$peer_name}
             // Audit log — write to dedicated file AND syslog for reliability.
             // syslog routing varies by pfSense version so we maintain our own log.
             $audit_msg = "Peer provisioned: '{$descr}' on tunnel {$tun_name}"
-                . " IP={$assignedip}"
+                . " IP={$assigned_raw}"
                 . " tier={$peer_tier}"
-                . ($peer_transport === 'websocket' ? ' transport=websocket' : '')
                 . (!empty($verify_warnings) ? ' WARNINGS=' . implode(';', $verify_warnings) : '');
             syslog(LOG_NOTICE, "WG Suite: {$audit_msg}");
             wgx_audit_log($audit_msg);
@@ -4143,11 +4035,7 @@ Here is your WireGuard VPN configuration for: {$peer_name}
             }
 
             $conf_files = glob($extract_dir . "/*.conf");
-            $processed = 0;
-            $a_peers = wgx_get_config_array("peer");
-            $wg_bin_path = is_executable("/usr/local/bin/wg")
-                ? "/usr/local/bin/wg"
-                : "/usr/bin/wg";
+            $candidates = [];
 
             foreach ($conf_files as $file) {
                 $filename = basename($file, ".conf");
@@ -4172,11 +4060,7 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                         $privkey = trim($m[1]);
                     }
                     if (
-                        preg_match(
-                            "/^\s*Address\s*=\s*([^,\s\/]+)/i",
-                            $line,
-                            $m
-                        )
+                        preg_match('/^\s*Address\s*=\s*(.+)$/i', $line, $m)
                     ) {
                         $ip = trim($m[1]);
                     }
@@ -4190,65 +4074,23 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                     $peer_name = preg_replace('/_\d+$/', "", $filename);
                 }
 
-                // Clean up placeholder private keys
-                if ($privkey === "<INSERT_PRIVATE_KEY_HERE>") {
+                // Exported after its one-time view, the file holds a placeholder.
+                if (!wgx_key_valid($privkey)) {
                     $privkey = "";
                 }
 
                 // Mathematically derive the Public Key if not explicitly provided in older backups
                 if (empty($pubkey) && !empty($privkey)) {
-                    $pubkey = wgx_derive_public($wg_bin_path, $privkey);
+                    $pubkey = wgx_derive_public($wg_bin, $privkey);
                 }
 
-                // Reject anything that doesn't look like a WireGuard key and
-                // a real IP before it reaches the config or the kernel.
-                if (!preg_match('/^[A-Za-z0-9+\/]{43}=$/', $pubkey) || !is_ipaddr($ip)) {
-                    continue;
-                }
-                if (!empty($pubkey) && !empty($ip)) {
-                    $new_peer = [
-                        "enabled" => "yes",
-                        "tun" => $tunName,
-                        "descr" => $peer_name,
-                        "dynamic" => "yes",
-                        "endpoint" => "",
-                        "port" => "",
-                        "keepalive" => "25",
-                        "publickey" => $pubkey,
-                        "privatekey" => $privkey,
-                        "presharedkey" => $psk,
-                        "allowedips" => [
-                            "row" => [
-                                [
-                                    "address" => $ip,
-                                    "mask" => "32",
-                                    "descr" => "",
-                                ],
-                            ],
-                        ],
-                    ];
-                    $a_peers[] = $new_peer;
-                    $processed++;
-
-                    // === INSTANT KERNEL INJECTION ===
-                    $wg_args = ["set", $tunName, "peer", $pubkey];
-                    if (!empty($psk)) {
-                        $tmp_psk = tempnam(sys_get_temp_dir(), "wg_psk_");
-                        file_put_contents($tmp_psk, $psk);
-                        chmod($tmp_psk, 0600);
-                        $wg_args[] = "preshared-key";
-                        $wg_args[] = $tmp_psk;
-                    }
-                    $wg_args[] = "persistent-keepalive";
-                    $wg_args[] = "25";
-                    $wg_args[] = "allowed-ips";
-                    $wg_args[] = $ip . "/32";
-                    wgx_wg_exec($wg_bin_path, $wg_args);
-                    if (isset($tmp_psk)) {
-                        @unlink($tmp_psk);
-                        unset($tmp_psk);
-                    }
-                }
+                $candidates[] = [
+                    "descr" => $peer_name,
+                    "publickey" => $pubkey,
+                    "privatekey" => $privkey,
+                    "presharedkey" => $psk,
+                    "allowedips" => ["row" => wgx_parse_ips($ip)],
+                ];
             }
 
             // Cleanup temp directory safely
@@ -4260,27 +4102,15 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                 @rmdir($extract_dir);
             }
 
-            if ($processed > 0) {
-                global $config;
-                if (function_exists("config_set_path")) {
-                    config_set_path(
-                        "installedpackages/wireguard/peers/item",
-                        $a_peers
-                    );
-                } else {
-                    $config["installedpackages"]["wireguard"]["peers"]["item"] = $a_peers;
-                }
-                write_config(
-                    "WG Suite: Restored {$processed} peers from backup."
-                );
-                sync_package("wireguard");
-            }
+            [$added, $refused] = wgx_import_peers($tunName, $candidates);
 
             ob_end_clean();
             header("Content-Type: application/json");
             echo json_encode([
-                "success" => true,
-                "message" => "Successfully restored and injected {$processed} peers!",
+                "success" => $added > 0,
+                "message" => "Restored {$added} peers."
+                    . ($added ? " The archive does not hold access policies, schedules or expiry dates, so they have full access." : "")
+                    . ($refused ? "\n\nSkipped:\n" . implode("\n", $refused) : ""),
             ]);
             exit();
         }
@@ -4472,6 +4302,7 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                 write_config(
                     "WG Suite: Purged Private Key after one-time view for peer '{$peer["descr"]}'"
                 );
+                wgx_ha_maybe_sync(); // the backup holds a copy of the key
             }
 
             ob_end_clean();
@@ -4480,8 +4311,6 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
             echo json_encode($resp);
             exit();
         }
-
-        // === 4.Q.5 GET: download_ws_bundle — peer WebSocket bundle zip ===
 
         // === 4.R. GET: get_peer_bw — live bandwidth poll ===
         if (
@@ -4715,6 +4544,7 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
 
             $tmp_dir = sys_get_temp_dir() . "/wgx_" . bin2hex(random_bytes(8));
             mkdir($tmp_dir, 0700);
+            $exported = []; // indices of the peers that really are in the archive
 
             try {
                 foreach ($peer_indices as $idx) {
@@ -4797,7 +4627,7 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                     $safe_desc = ltrim($safe_desc, "._");
                     $filename = "{$tmp_dir}/{$safe_desc}_{$idx}.conf";
 
-                    file_put_contents(
+                    $written = file_put_contents(
                         $filename,
                         "# WGX_NAME: " .
                             ($peer["descr"] ?? "") .
@@ -4806,6 +4636,10 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                             "\n" .
                             $conf
                     );
+                    if ($written === false) {
+                        throw new RuntimeException("Could not write the configuration files.");
+                    }
+                    $exported[] = $idx;
                 }
 
                 if (class_exists("ZipArchive")) {
@@ -4820,7 +4654,9 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                     foreach (glob("{$tmp_dir}/*.conf") as $f) {
                         $zip->addFile($f, basename($f));
                     }
-                    $zip->close();
+                    if (!$zip->close()) {
+                        throw new RuntimeException("Could not write the ZIP archive.");
+                    }
 
                     header("Content-Type: application/zip");
                     header(
@@ -4850,11 +4686,12 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                         ],
                         $tar_pipes
                     );
-                    if (is_resource($tar_proc)) {
-                        fclose($tar_pipes[0]);
-                        fclose($tar_pipes[1]);
-                        fclose($tar_pipes[2]);
-                        proc_close($tar_proc);
+                    if (!is_resource($tar_proc)) {
+                        throw new RuntimeException("Could not run tar.");
+                    }
+                    array_map("fclose", $tar_pipes);
+                    if (proc_close($tar_proc) !== 0) {
+                        throw new RuntimeException("Could not write the archive.");
                     }
                     header("Content-Type: application/gzip");
                     header(
@@ -4864,6 +4701,25 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                     readfile($tmp_tgz);
                     @unlink($tmp_tgz);
                     @unlink($tmp_base);
+                }
+
+                // One-time view, as in get_conf_data. PHP stops at the flush if the
+                // browser has gone away, and then the keys are kept.
+                while (ob_get_level() > 0) {
+                    ob_end_flush();
+                }
+                flush();
+                $purged = 0;
+                foreach ($exported as $idx) {
+                    if (!empty($a_peers[$idx]["privatekey"])) {
+                        unset($a_peers[$idx]["privatekey"]);
+                        $purged++;
+                    }
+                }
+                if ($purged > 0) {
+                    config_set_path("installedpackages/wireguard/peers/item", $a_peers);
+                    write_config("WG Suite: Purged {$purged} private key(s) after bulk export");
+                    wgx_ha_maybe_sync(); // the backup holds a copy of the keys
                 }
             } finally {
                 foreach (glob("{$tmp_dir}/*.conf") ?: [] as $f) {
@@ -5624,7 +5480,7 @@ then come back here to provision peers.
                                     <button class="btn btn-xs btn-rot" onclick="rotateKeys(<?= $idx ?>, <?= $json_name ?>)" title="Rotate Keys"><i class="fa fa-refresh"></i></button>
                                     <button class="btn btn-xs btn-primary" onclick="openEmailModal(<?= $idx ?>, <?= $json_name ?>, <?= $json_email ?>)" title="Email Config"><i class="fa fa-envelope"></i></button>
                                     <button class="btn btn-xs btn-warning" onclick="killPeer(<?= $json_tun ?>, <?= $json_pubkey ?>)" title="Kill Connection"><i class="fa fa-bolt"></i></button>
-                                    <button class="btn btn-xs btn-default" onclick="pingPeer(<?= json_encode(implode(',', $ip_parts)) ?>, <?= $json_name ?>, this)" title="Ping Peer"><i class="fa fa-wifi"></i></button>
+                                    <button class="btn btn-xs btn-default" onclick="pingPeer(<?= htmlspecialchars(json_encode(implode(',', $ip_parts)), ENT_QUOTES, 'UTF-8') ?>, <?= $json_name ?>, this)" title="Ping Peer"><i class="fa fa-wifi"></i></button>
                                     <button class="btn btn-xs btn-default" onclick="wgxOpenDoctor(<?= $idx ?>, <?= $json_name ?>)" title="Connectivity Doctor"><i class="fa fa-stethoscope"></i></button>
                                     <button class="btn btn-xs btn-danger" onclick="deletePeer(<?= $idx ?>, <?= $json_name ?>)" title="Delete Peer"><i class="fa fa-trash"></i></button>
                                     </td>
@@ -7360,16 +7216,20 @@ tr[class^='treegrid-parent-'] {
         }
     })();
 
+    const EXPORT_NOTE = "Private keys are deleted from the firewall once they are exported, so this download will be the only copy. Continue?";
+
     function downloadSelected() {
         const sel = [...document.querySelectorAll('.peer-checkbox:checked')].map(c => c.value);
         if (!sel.length) {
             alert("Select at least one peer.");
             return;
         }
+        if (!confirm(EXPORT_NOTE)) return;
         wgxDownload(`/wgx/vpn_wg_export.php?action=bulk_export&selected_peers=${encodeURIComponent(sel.join(','))}`, 'wgx_peers_export.zip');
     }
 
     function downloadAll() {
+        if (!confirm(EXPORT_NOTE)) return;
         wgxDownload('/wgx/vpn_wg_export.php?action=bulk_export', 'wgx_peers_export.zip');
     }
 
@@ -7848,9 +7708,6 @@ tr[class^='treegrid-parent-'] {
             emailField.value = storedEmail;
             if (prefillNote) prefillNote.style.display = storedEmail ? '' : 'none';
 
-            // Every peer uses standard UDP transport, so the SMTP path is always
-            // available. This used to branch on a WebSocket flag that hid the
-            // send button; with WS transport gone there is nothing to hide.
             var emailFieldRow = document.getElementById('emailTarget') ? document.getElementById('emailTarget').closest('.form-group') : null;
             var smtpNotice = document.getElementById('emailSmtpNotice');
             var sendBtn = document.getElementById('btnSendMail');

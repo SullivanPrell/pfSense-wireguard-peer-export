@@ -95,13 +95,8 @@ display_top_tabs($tab_array);
 <td>
 Mobile responsive layout across all pages &mdash;
 <code>wg show all dump</code> consolidation (3&times; fewer subprocesses) &mdash;
-WS server IPv6 fix, write timeout, periodic stats logging &mdash;
-Tunnel client auto-reconnect with exponential backoff &mdash;
-GPS check-in rate limiting and file locking &mdash;
 Configurable business hours &mdash;
 Expiry warning emails 24h before peer expiry &mdash;
-DEV nuke gated behind <code>WGX_DEV_MODE</code> constant &mdash;
-WS deployment service probe &mdash;
 Audit log CSV export &mdash;
 Credits tab across all pages
 </td>
@@ -111,11 +106,8 @@ Credits tab across all pages
 <td>May 2026</td>
 <td>
 NOC dashboard with stat cards, sparklines, anomaly badges &mdash;
-GPS check-in PWA &mdash;
-S2S deployment wizard (Primary/Secondary role picker) &mdash;
 HA Sync modal &mdash;
 System audit trail at <code>/var/db/wgx_audit.log</code> &mdash;
-WebSocket transport layer &mdash;
 IP reputation and geolocation (opt-in) &mdash;
 Bandwidth quota enforcement via pfSense alias
 </td>

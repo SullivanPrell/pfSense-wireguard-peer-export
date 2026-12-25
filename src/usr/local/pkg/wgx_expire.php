@@ -36,8 +36,10 @@ register_shutdown_function(function() use ($lock_file) {
 });
 
 $now          = time();
+$wgx_settings = config_get_path('installedpackages/wgexport/config/0', []);
 $changed      = false;
 $alias_changed = false;
+$mails        = []; // [body, subject], sent once the changes are saved
 
 // === 2.B. Peer Expiration & Time-Based Scheduling ===
 $current_day  = (int)date('N'); // ISO-8601: 1=Monday, 7=Sunday
@@ -58,16 +60,10 @@ if (is_array($a_peers)) {
                 $warn_descr = $peer['descr'] ?? 'Unknown';
                 $warn_tun   = $peer['tun']   ?? 'Unknown';
                 syslog(LOG_NOTICE, "WG Suite: Peer '{$warn_descr}' expires in " . round($expires_in / 3600) . "h");
-                if (!function_exists('send_smtp_message')) {
-                    @include_once('/etc/inc/notify.inc');
-                }
-                if (function_exists('send_smtp_message') &&
-                    !empty(config_get_path('notifications/smtp/ipaddress'))) {
-                    @send_smtp_message(
-                        "WG Suite Automated Notice\n\nPeer '{$warn_descr}' on tunnel {$warn_tun} will expire in approximately " . round($expires_in / 3600) . " hour(s) at " . date('Y-m-d H:i:s T', (int)$peer['expire_time']) . ".\n\nYou can extend or remove the expiry from the WG Suite Export page.\n",
-                                       "WG Suite: Peer '{$warn_descr}' expires soon"
-                    );
-                    }
+                $mails[] = [
+                    "WG Suite Automated Notice\n\nPeer '{$warn_descr}' on tunnel {$warn_tun} will expire in approximately " . round($expires_in / 3600) . " hour(s) at " . date('Y-m-d H:i:s T', (int)$peer['expire_time']) . ".\n\nYou can extend or remove the expiry from the WG Suite Export page.\n",
+                    "WG Suite: Peer '{$warn_descr}' expires soon",
+                ];
             }
 
             if ($now > (int)$peer['expire_time']) {
@@ -77,30 +73,15 @@ if (is_array($a_peers)) {
                 $tun_exp   = $peer['tun']   ?? 'Unknown';
                 syslog(LOG_NOTICE, "WG Suite: Auto-disabled expired peer '{$descr_exp}' on {$tun_exp}");
 
-                // Email notification to admin notify address
-                if (!function_exists('send_smtp_message')) {
-                    @include_once('/etc/inc/notify.inc');
-                }
-                if (function_exists('send_smtp_message') &&
-                    !empty(config_get_path('notifications/smtp/ipaddress'))) {
-                    $exp_subject = "WG Suite: Peer '{$descr_exp}' has expired";
-                    $exp_body    = "WG Suite Automated Notice
-
-"
-                        . "The following WireGuard peer has reached its expiry time and has been automatically disabled:
-
-"
-                        . "  Peer:    {$descr_exp}
-"
-                        . "  Tunnel:  {$tun_exp}
-"
-                        . "  Expired: " . date('Y-m-d H:i:s T') . "
-
-"
-                        . "You can re-enable or delete this peer from the WG Suite Export page.
-";
-                    @send_smtp_message($exp_body, $exp_subject);
-                }
+                $mails[] = [
+                    "WG Suite Automated Notice\n\n"
+                        . "The following WireGuard peer has reached its expiry time and has been automatically disabled:\n\n"
+                        . "  Peer:    {$descr_exp}\n"
+                        . "  Tunnel:  {$tun_exp}\n"
+                        . "  Expired: " . date('Y-m-d H:i:s T') . "\n\n"
+                        . "You can re-enable or delete this peer from the WG Suite Export page.\n",
+                    "WG Suite: Peer '{$descr_exp}' has expired",
+                ];
                 continue;
             }
         }
@@ -136,12 +117,17 @@ if (is_array($a_peers)) {
         }
 
         if ($schedule !== 'always') {
-            if ($should_be_enabled && !$is_enabled && empty($peer['expire_time'])) {
+            // wgx_sched_off marks a peer this block switched off. Only those may be
+            // switched back on: an admin's Kill or Disable has to stick.
+            $expired = !empty($peer['expire_time']) && $now > (int)$peer['expire_time'];
+            if ($should_be_enabled && isset($peer['wgx_sched_off']) && !$expired) {
                 $peer['enabled'] = 'yes';
+                unset($peer['wgx_sched_off']);
                 $changed = true;
                 syslog(LOG_NOTICE, "WG Suite: Schedule ('{$schedule}') starting - Enabled peer '{$peer['descr']}'");
             } elseif (!$should_be_enabled && $is_enabled) {
                 $peer['enabled'] = 'no';
+                $peer['wgx_sched_off'] = '1';
                 $changed = true;
                 syslog(LOG_NOTICE, "WG Suite: Schedule ('{$schedule}') ended - Disabled peer '{$peer['descr']}'");
             }
@@ -182,10 +168,65 @@ if (is_array($a_peers)) {
     }
 }
 
+$wg_bin  = is_executable('/usr/local/bin/wg') ? '/usr/local/bin/wg' : '/usr/bin/wg';
+
+// === 2.C.1. Key Rotation (3 AM) ===
+// A rotated peer is offline until it gets its new configuration, so no peer is
+// rotated without a week's notice, however overdue it is.
+if (($wgx_settings['auto_cron'] ?? '') === 'true' && $current_hour === 3 && is_array($a_peers)) {
+    $rotation_changed = false;
+    foreach ($a_peers as &$peer) {
+        $interval = (int)($peer['wgx_autorotate'] ?? 0) * 86400;
+        if ($interval <= 0) continue;
+
+        $descr = $peer['descr'] ?? 'Unknown';
+        if (empty($peer['key_created'])) {
+            $peer['key_created'] = $now; // age unknown, so count from today
+            $rotation_changed = true;
+        }
+        $due    = (int)$peer['key_created'] + $interval;
+        $warned = (int)($peer['wgx_rotation_warned'] ?? 0);
+        $told   = $warned >= (int)$peer['key_created']; // not a notice about earlier keys
+
+        if (!$told && $now >= $due - 604800) {
+            $peer['wgx_rotation_warned'] = $now;
+            $rotation_changed = true;
+            $date = date('Y-m-d', max($due, $now + 604800));
+            syslog(LOG_NOTICE, "WG Suite: Keys of peer '{$descr}' will be rotated on {$date}");
+            $mails[] = [
+                "WG Suite Automated Notice\n\nThe keys of peer '{$descr}' will be rotated automatically on {$date}.\n\nFrom then on the peer cannot connect until you export its new configuration from the WG Suite Export page and install it on the device.\n",
+                "WG Suite: Key rotation due soon for '{$descr}'",
+            ];
+        } elseif ($told && $now >= max($due, $warned + 604800)) {
+            // One shell for both keys keeps the private key out of the process list.
+            $pair = [];
+            $wg   = escapeshellarg($wg_bin);
+            exec("k=\$({$wg} genkey) && echo \"\$k\" && echo \"\$k\" | {$wg} pubkey", $pair);
+            if (count(preg_grep('/^[A-Za-z0-9+\/]{43}=$/D', $pair)) !== 2) {
+                syslog(LOG_ERR, "WG Suite: Could not generate new keys for peer '{$descr}', keeping the old ones");
+                continue;
+            }
+            [$peer['privatekey'], $peer['publickey']] = $pair;
+            $peer['key_created'] = $now;
+            $peer['wgx_rotation_warned'] = 0;
+            $rotation_changed = true;
+            syslog(LOG_NOTICE, "WG Suite: Rotated the keys of peer '{$descr}'");
+            $mails[] = [
+                "WG Suite Automated Notice\n\nThe keys of peer '{$descr}' have been rotated. The peer cannot connect until you export its new configuration from the WG Suite Export page and install it on the device.\n",
+                "WG Suite: Keys rotated for '{$descr}'",
+            ];
+        }
+    }
+    unset($peer);
+    if ($rotation_changed) {
+        config_set_path('installedpackages/wireguard/peers/item', $a_peers);
+        $changed = true;
+    }
+}
+
 // === 2.D. Telemetry Archiving ===
 $archive = []; // Initialise before the wg transfer block so quota check always has it
 // even when wg produces no transfer output.
-$wg_bin  = is_executable('/usr/local/bin/wg') ? '/usr/local/bin/wg' : '/usr/bin/wg';
 if (!empty($wg_bin)) {
     $out = [];
     exec(escapeshellarg($wg_bin) . ' show all transfer 2>/dev/null', $out);
@@ -233,7 +274,6 @@ if (!empty($wg_bin)) {
 }
 
 // === 2.D.1. Automated Bandwidth Throttling (QoS Alias) ===
-$wgx_settings    = config_get_path('installedpackages/wgexport/config/0', []);
 $quota_limit_gb   = max(1, (int)($wgx_settings['quota_limit_gb'] ?? 100));
 $quota_limit_bytes = $quota_limit_gb * 1024 * 1024 * 1024;
 $throttled_ips    = [];
@@ -300,6 +340,49 @@ if ($alias_changed) {
     config_set_path('aliases/alias', $all_aliases);
     $changed = true;
     syslog(LOG_NOTICE, "WG Suite: Updated WGX_THROTTLED alias for QoS (" . count($unique_ips) . " peers throttled).");
+}
+
+// === 2.D.2. Save & Runtime Refresh ===
+// Before the lookups below: they can wait on the network for a long time, and
+// write_config() would then overwrite whatever an admin saved meanwhile.
+if ($changed) {
+    write_config("WG Suite: Automated peer management (expiry/scheduling/AD sync/key rotation)");
+
+    if (function_exists('mark_subsystem_dirty')) {
+        mark_subsystem_dirty('wireguard');
+    }
+
+    try {
+        foreach ([
+            '/usr/local/pkg/wireguard/includes',
+            '/usr/local/pkg/wireguard-kmod/includes',
+            '/usr/local/share/pfSense/pkg/wireguard/includes',
+        ] as $_wg_inc) {
+            @include_once("{$_wg_inc}/wg_globals.inc");
+            @include_once("{$_wg_inc}/wg.inc");
+            @include_once("{$_wg_inc}/wg_service.inc");
+            if (function_exists('wg_resync') || function_exists('setup_wg')) break;
+        }
+        unset($_wg_inc);
+
+        if (function_exists('wg_tunnel_sync')) {
+            // The tunnel list is a required argument.
+            wg_tunnel_sync(array_column(config_get_path('installedpackages/wireguard/tunnels/item', []), 'name'));
+        } elseif (function_exists('setup_wg')) {
+            setup_wg();
+        }
+    } catch (\Throwable $e) {
+        syslog(LOG_ERR, 'WG Suite: Runtime refresh failed — ' . $e->getMessage());
+    }
+
+    if ($alias_changed && function_exists('filter_configure')) {
+        filter_configure();
+    }
+}
+
+// Does nothing when pfSense has no SMTP server configured.
+foreach ($mails as [$body, $subject]) {
+    @send_smtp_message($body, $subject);
 }
 
 // === 2.E. IP Reputation & Geolocation ===
@@ -473,41 +556,6 @@ if ($current_month !== $last_month) {
     // Send report via webhook if configured
     if (function_exists('wgx_send_webhook')) {
         wgx_send_webhook('quota', "Monthly bandwidth report for {$prev_month} generated. File: {$report_file}", ['month' => $prev_month]);
-    }
-}
-
-// === 2.G. Daemon Footer & Runtime Refresh ===
-if ($changed) {
-    write_config("WG Suite: Automated peer management (expiry/scheduling/AD sync)");
-
-    if (function_exists('mark_subsystem_dirty')) {
-        mark_subsystem_dirty('wireguard');
-    }
-
-    try {
-        foreach ([
-            '/usr/local/pkg/wireguard/includes',
-            '/usr/local/pkg/wireguard-kmod/includes',
-            '/usr/local/share/pfSense/pkg/wireguard/includes',
-        ] as $_wg_inc) {
-            @include_once("{$_wg_inc}/wg_globals.inc");
-            @include_once("{$_wg_inc}/wg.inc");
-            @include_once("{$_wg_inc}/wg_service.inc");
-            if (function_exists('wg_resync') || function_exists('setup_wg')) break;
-        }
-        unset($_wg_inc);
-
-        if (function_exists('wg_tunnel_sync')) {
-            wg_tunnel_sync();
-        } elseif (function_exists('setup_wg')) {
-            setup_wg();
-        }
-    } catch (\Throwable $e) {
-        syslog(LOG_ERR, 'WG Suite: Runtime refresh failed — ' . $e->getMessage());
-    }
-
-    if ($alias_changed && function_exists('filter_configure')) {
-        filter_configure();
     }
 }
 

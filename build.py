@@ -4,7 +4,7 @@ Build a pfSense/FreeBSD .pkg from the src/ tree.
 
 A pfSense package is an xz-compressed tar containing, in order:
 
-    +COMPACT_MANIFEST   package metadata (no file list)
+    +COMPACT_MANIFEST   package metadata (no file list or scripts)
     +MANIFEST           metadata + {path: "1$<sha256>"} for every file
     /absolute/paths...  the payload, stored with a leading slash
     /directories/       directory entries the package owns
@@ -20,7 +20,7 @@ and confirm a shipped .pkg matches this repository.
 Usage:
     ./build.py                 build dist/<name>-<version>.pkg
     ./build.py --list          show what would be packaged, with hashes
-    ./build.py --verify FILE   check a built .pkg against the src/ tree
+    ./build.py --verify FILE   check every byte of a built .pkg against this tree
 """
 
 from __future__ import annotations
@@ -49,7 +49,6 @@ MTIME = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
 OWNED_DIRS = [
     "/usr/local/www/wgx",
     "/usr/local/share/pfSense-pkg-wg-export",
-    "/usr/local/share/pfSense/priv",
 ]
 
 # Upstream shipped a mix of 0600, 0644 and 0711 -- artifacts of the author's
@@ -92,7 +91,9 @@ def build_manifests(files: list[tuple[str, Path]]) -> tuple[bytes, bytes]:
     meta = json.loads(METADATA.read_text())
     meta["flatsize"] = sum(p.stat().st_size for _, p in files)
 
-    compact = json.dumps(meta, separators=(",", ":")).encode()
+    # pkg's own compact manifests carry neither the file list nor the scripts.
+    compact = json.dumps({k: v for k, v in meta.items() if k != "scripts"},
+                         separators=(",", ":")).encode()
 
     full = dict(meta)
     full["files"] = {install: "1$" + sha256(p) for install, p in files}
@@ -111,13 +112,10 @@ def _entry(name: str, size: int, mode: int, typeflag: bytes) -> tarfile.TarInfo:
     return ti
 
 
-def build(output: Path | None = None) -> Path:
+def archive() -> bytes:
+    """The uncompressed package tar for the current src/ tree."""
     files = collect()
     compact, full = build_manifests(files)
-
-    meta = json.loads(METADATA.read_text())
-    output = output or DIST / f"{meta['name']}-{meta['version']}.pkg"
-    output.parent.mkdir(parents=True, exist_ok=True)
 
     raw = io.BytesIO()
     # format=GNU_FORMAT matches what FreeBSD's pkg(8) emits for these archives.
@@ -136,11 +134,18 @@ def build(output: Path | None = None) -> Path:
 
         for d in OWNED_DIRS:
             tar.addfile(_entry(d + "/", 0, 0o755, tarfile.DIRTYPE))
+    return raw.getvalue()
+
+
+def build(output: Path | None = None) -> Path:
+    meta = json.loads(METADATA.read_text())
+    output = output or DIST / f"{meta['name']}-{meta['version']}.pkg"
+    output.parent.mkdir(parents=True, exist_ok=True)
 
     # CHECK_CRC64 is what FreeBSD's pkg writes, and what `file` reports for
     # the upstream packages.
     output.write_bytes(
-        lzma.compress(raw.getvalue(), format=lzma.FORMAT_XZ,
+        lzma.compress(archive(), format=lzma.FORMAT_XZ,
                       check=lzma.CHECK_CRC64, preset=6)
     )
     return output
@@ -155,40 +160,40 @@ def cmd_list() -> None:
           f"{sum(p.stat().st_size for _, p in files):,} bytes")
 
 
+def _members(raw: bytes) -> set[tuple]:
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        return {
+            (m.name, m.type, m.mode, m.uid, m.gid, m.mtime, m.linkname,
+             hashlib.sha256(tar.extractfile(m).read() if m.isreg() else b"")
+             .hexdigest())
+            for m in tar
+        }
+
+
 def cmd_verify(pkg: Path) -> int:
-    """Confirm a built package's payload matches the current src/ tree."""
-    with lzma.open(pkg) as fh, tarfile.open(fileobj=fh) as tar:
-        members = {m.name: m for m in tar.getmembers()}
-        manifest_member = members.get("+MANIFEST")
-        if manifest_member is None:
-            print("FAIL: no +MANIFEST in archive")
-            return 1
-        with lzma.open(pkg) as fh2, tarfile.open(fileobj=fh2) as tar2:
-            manifest = json.load(tar2.extractfile("+MANIFEST"))
+    """Confirm a built package is exactly what the current src/ tree builds.
 
-    expected = {install: "1$" + sha256(p) for install, p in collect()}
-    declared = manifest.get("files", {})
+    Compares the archive itself, never what its manifest claims about it: the
+    manifest is written by whoever built the package. The comparison is made
+    after decompression because xz output can differ between liblzma versions.
+    """
+    actual, expected = lzma.decompress(pkg.read_bytes()), archive()
+    if actual == expected:
+        print(f"every byte of the archive matches src/ and pkg/ "
+              f"({len(collect())} files): 0 problem(s)")
+        return 0
 
-    problems = 0
-    for path in sorted(set(expected) | set(declared)):
-        if path not in declared:
-            print(f"MISSING FROM PKG: {path}")
-            problems += 1
-        elif path not in expected:
-            print(f"NOT IN SOURCE:    {path}")
-            problems += 1
-        elif declared[path] != expected[path]:
-            print(f"HASH MISMATCH:    {path}")
-            problems += 1
-
-    for path in declared:
-        if path not in members:
-            print(f"DECLARED BUT ABSENT FROM ARCHIVE: {path}")
-            problems += 1
-
-    print(f"\nchecked {len(declared)} files against src/: "
-          f"{problems} problem(s)")
-    return 1 if problems else 0
+    got, want = _members(actual), _members(expected)
+    got_names, want_names = {m[0] for m in got}, {m[0] for m in want}
+    problems = (
+        [f"MISSING FROM PKG: {n}" for n in sorted(want_names - got_names)]
+        + [f"NOT IN SOURCE:    {n}" for n in sorted(got_names - want_names)]
+        + [f"DIFFERS:          {n}" for n in
+           sorted({m[0] for m in got ^ want} & got_names & want_names)]
+    ) or ["LAYOUT DIFFERS:   same members, but not the same archive bytes"]
+    print("\n".join(problems))
+    print(f"\nchecked against src/ and pkg/: {len(problems)} problem(s)")
+    return 1
 
 
 def main() -> int:
@@ -197,7 +202,7 @@ def main() -> int:
     ap.add_argument("--list", action="store_true",
                     help="list files that would be packaged")
     ap.add_argument("--verify", metavar="FILE",
-                    help="verify a built .pkg against src/")
+                    help="verify a built .pkg against this source tree")
     ap.add_argument("-o", "--output", metavar="FILE", help="output path")
     args = ap.parse_args()
 

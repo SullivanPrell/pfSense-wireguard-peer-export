@@ -80,6 +80,9 @@ function is_subnet($v) {
     [$ip, $bits] = explode('/', $v, 2);
     return is_ipaddr($ip) && ctype_digit($bits) && (int)$bits <= (is_ipaddrv6($ip) ? 128 : 32);
 }
+function is_ipaddroralias($v) {
+    return is_ipaddr($v) || in_array($v, array_column(config_get_path('aliases/alias', []), 'name'), true);
+}
 function gen_subnet($ip, $bits) {
     if (!is_ipaddrv4($ip)) { return ''; }
     $l = ip2long($ip); $m = $bits == 0 ? 0 : (~0 << (32 - (int)$bits)) & 0xFFFFFFFF;
@@ -106,22 +109,23 @@ function install_cron_job($cmd, $en = true, $m = null, $h = null, $md = null, $m
 }
 function configure_cron() { return true; }
 function fastcgi_finish_request() { return true; }
-function send_smtp_message($body, $subject, $force = false) { $GLOBALS['__mail'][] = $subject; return true; }
+function send_smtp_message($body, $subject, $force = false) { $GLOBALS['__mail'][] = [$subject, $body]; return true; }
 
 // ---------------------------------------------------- interfaces/filter --
-function filter_configure() { return true; }
+function filter_configure() { $GLOBALS['__calls'][] = ['filter_configure']; return true; }
 function filter_configure_sync($rdr = true) { return true; }
 function interface_configure($if, $reload = false) { return true; }
 function interfaces_configure() { return true; }
 function interface_bring_down($if, $des = false, $ifcfg = false) { return true; }
 
 // ------------------------------------------------------------ packages --
-function sync_package($pkg) { return true; }
+function sync_package($pkg) { $GLOBALS['__calls'][] = ['sync_package', $pkg]; return true; }
 
 // ----------------------------------------------------------- wireguard --
 function wg_resync() { return [true, 'stub']; }
 function wg_toggle_wireguard($en = true) { return [true, 'stub']; }
-function wg_tunnel_sync($tuns = null, $a = false, $b = false, $c = false) { return ['tunnels' => []]; }
+// The first argument is required, as in the real package.
+function wg_tunnel_sync($tuns, $a = false, $b = true, $c = false) { $GLOBALS['__calls'][] = ['wg_tunnel_sync', $tuns]; return ['ret_code' => 0, 'tunnels' => []]; }
 function wg_delete_tunnel($name) { return [true, 'stub']; }
 function setup_wg($a = null) { return true; }
 

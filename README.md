@@ -47,7 +47,6 @@ A per-peer diagnostic engine that walks the full connectivity chain and reports 
 9. **Traffic flow** — rx-only or tx-only asymmetry diagnosed separately (one-way traffic is the signature of the rule trap or missing NAT)
 10. **Addressing** — peer /32 inside the tunnel subnet; catches duplicate IPs and duplicate public keys across peers on the same tunnel
 11. **Path-MTU probe** — DF-set ICMP ladder to the live endpoint (1500 → 1492 → 1472 → 1420); prescribes a concrete MTU and MSS clamp when the path is constrained; reports inconclusive rather than a false alarm when the client blocks ICMP
-12. **WebSocket listener** — (WS tunnels only) verifies the TCP WS port has a local listener
 
 The modal shows a colour-coded result for each check and a **Next Step** banner carrying the first failure's remediation so there is no ambiguity about where to start.
 
@@ -60,7 +59,7 @@ Tunnels can now be deleted directly from the WireGuard Status panel via a trash 
 - Tunnels with peers require an explicit **cascade confirmation**: click OK to delete the tunnel and all its peers from the kernel and config simultaneously
 - A **type-the-tunnel-name prompt** is required in the browser, and the name match is re-enforced server-side — no accidental one-click deletes
 - Cascaded peers are removed from the kernel via `wg set … peer … remove` before the config is touched
-- WGX-managed outbound NAT rules (`WGX: Auto-created outbound NAT for <tun>`) are cleaned up automatically; manually created rules are left untouched
+- WGX-managed outbound NAT rules (`WGX Auto-NAT for <tun>` and the Setup wizard's `WG Auto Setup: Outbound NAT for <description>`) are cleaned up automatically; manually created rules are left untouched
 - Follows all established WGX conventions: CSRF, rate limiting, `config_get_path` / `config_set_path`, audit log, HA sync
 
 ---
@@ -96,7 +95,7 @@ Previous versions computed IP capacity and usage incorrectly: `used_ips` increme
 
 - **Visual Telemetry & NOC Dashboard:** A dedicated Network Operations Center (NOC) dashboard featuring live Rx/Tx bandwidth charts, IP subnet exhaustion pie charts with per-tunnel breakdown, a 24-hour aggregated usage trend chart, a live Top Talkers table, and a country distribution panel.
 
-- **Peer Connectivity Doctor:** Per-peer 12-check diagnostic modal covering the full chain from config through kernel, port binding, firewall rules (including the protocol/TCP-flags trap), NAT, handshake, traffic symmetry, addressing conflicts, path-MTU, and WebSocket listener. Each check provides a plain-English result and a concrete remediation step.
+- **Peer Connectivity Doctor:** Per-peer 11-check diagnostic modal covering the full chain from config through kernel, port binding, firewall rules (including the protocol/TCP-flags trap), NAT, handshake, traffic symmetry, addressing conflicts, and path-MTU. Each check provides a plain-English result and a concrete remediation step.
 
 - **Delete Tunnel:** Remove tunnels (and optionally cascade-delete their peers) directly from the WireGuard Status panel, with assignment guard, typed-name confirmation, kernel teardown, NAT cleanup, and HA sync.
 
@@ -110,9 +109,7 @@ Previous versions computed IP capacity and usage incorrectly: `used_ips` increme
 
 - **Import `.conf` Files:** Upload an existing WireGuard configuration file and the UI automatically parses keys, IPs, and endpoints to pre-fill the provisioning modal.
 
-- **Expiration, Identity Sync & Telemetry Daemon:** A background cron job automatically disables peers at their expiration date, syncs with LDAP/Local User accounts (`ad_sync:` prefix) to revoke VPN access when accounts are disabled, and archives bandwidth telemetry for the dashboard.
-
-- **Auto-Update Checker:** A background checker (Daily, Weekly, or Never) alerts you to new versions with a one-click Download & Install Now banner.
+- **Expiration, Identity Sync & Telemetry Daemon:** A background cron job automatically disables peers at their expiration date, disables peers whose description is `ad_sync:<username>` when that account is disabled or missing in the pfSense User Manager (local accounts only; an LDAP-only user counts as missing), and archives bandwidth telemetry for the dashboard.
 
 - **Advanced Peer Management:** Key Rotation (revoke + fresh keypair), Kill Connection (instant kernel drop), and Delete Peer — all from the peer row action buttons.
 
@@ -122,9 +119,7 @@ Previous versions computed IP capacity and usage incorrectly: `used_ips` increme
 
 - **Global Security Policies:** Enforce mandatory Pre-Shared Keys (PSK) for all new peers and configure fallback subnets for split tunnelling.
 
-- **Resilient HA Sync Wizard:** Push peers to a backup node over XMLRPC with a Strict TLS toggle. Failed sync attempts are queued and retried automatically by the daemon.
-
-- **Self-Healing & Persistence:** Auto-Bootstrap persistence survives pfSense firmware upgrades, pre-install backups protect config during updates, and aggressive UI tab healing keeps native menus intact.
+- **Resilient HA Sync Wizard:** Push peers to a backup node over XMLRPC with a Strict TLS toggle. A failed sync is not retried by itself: the next change to a peer syncs everything again, or use Sync Now.
 
 - **100% Offline Assets:** Locally installed JavaScript libraries for QR codes and charts with built-in dependency validation — no external CDN calls.
 
@@ -136,7 +131,7 @@ Previous versions computed IP capacity and usage incorrectly: `used_ips` increme
 
 - **FRR OSPF Dynamic Routing Injection:** Automatically inject new tunnel interfaces into the pfSense FRR OSPF package during setup to broadcast routes across a mesh network.
 
-- **Dedicated System Audit Trail:** The Audit tab filters native pfSense system logs to provide a searchable history of all WG Suite actions — peer creations, deletions, key rotations, S2S deployments.
+- **Dedicated System Audit Trail:** The Audit tab filters native pfSense system logs to provide a searchable history of all WG Suite actions — peer creations, deletions, key rotations.
 
 ---
 
@@ -159,6 +154,17 @@ SSH into pfSense (option 8 for a shell) and install it:
 ```bash
 pkg add -fM /tmp/pfSense-pkg-wg-export-2.0.0.pkg
 ```
+
+Installing registers a maintenance job that runs every five minutes. Up to and
+including 2.0.0 the package never registered it, so upgrading starts enforcing
+limits that were only recorded until now. Its first run cuts off:
+
+- peers whose expiry date has passed, or that are outside their access schedule;
+- peers over their data quota, **100 GB by default for every peer that is not
+  exempt**, counted since the tunnel last came up;
+- `ad_sync:` peers whose user is not an enabled local pfSense account.
+
+Check for such peers that are still in use before you upgrade.
 
 Every release is built by [a GitHub Action](.github/workflows/release.yml) that
 runs the full test suite, builds twice to confirm the output is reproducible,
@@ -262,11 +268,11 @@ The suite automatically generates server keys, creates the interface, assigns IP
 6. Download the `.conf` or scan the QR code
 7. Click **Provision & Save**
 
-> ⚠️ Download or scan before clicking Save — the private key is generated statelessly and wiped from memory once saved.
+> ⚠️ Download or scan the configuration before clicking Save. After that you can open or export it with its private key **once**; the key is then deleted from the firewall.
 
 ### 3. Diagnose a Peer
 
-Click the **stethoscope icon** (🩺) on any peer row to open the Connectivity Doctor. The modal runs all 12 checks against the live system and returns within a few seconds (the path-MTU probe accounts for most of the time). Each failed or warned check shows a concrete fix. Click **Run again** to re-check after making a change.
+Click the **stethoscope icon** (🩺) on any peer row to open the Connectivity Doctor. The modal runs all 11 checks against the live system and returns within a few seconds (the path-MTU probe accounts for most of the time). Each failed or warned check shows a concrete fix. Click **Run again** to re-check after making a change.
 
 ### 4. Delete a Tunnel
 
@@ -281,7 +287,7 @@ The peer list shows tunnel, public key, allowed IPs, live status, and Rx/Tx usag
 - **Rotate Keys:** refresh icon → revoke and re-key
 - **Bandwidth Graph:** bar-chart icon → per-peer 24h graph
 - **Kill Connection:** bolt icon → instant kernel drop
-- **Connectivity Doctor:** stethoscope icon → 12-check diagnostic
+- **Connectivity Doctor:** stethoscope icon → 11-check diagnostic
 - **Delete:** trash icon → permanent removal
 - **Bulk Download:** Download All → archive of every peer's config
 
@@ -290,13 +296,13 @@ The peer list shows tunnel, public key, allowed IPs, live status, and Rx/Tx usag
 ## 🔒 Security & Architecture
 
 - **100% Offline & Air-Gap Safe:** All frontend libraries are installed locally — no external CDN calls from the WebGUI
-- **Hardened Admin Verification:** Authentication strictly queries the pfSense native system configuration for `admins` group membership
+- **Administrators Only:** The pages use pfSense's own login and page checks and define no privilege of their own, so only the `admin` account, the `admins` group and users with "WebCfg - All pages" can open them
 - **Strict CSRF Protection:** All background interactions use pfSense native tokens
 - **Server-Side Validation:** Inputs sanitised server-side; IP conflicts blocked before writing to config
-- **Stateless Key Management:** Private keys are generated by the firewall's `wg` binary, sent directly to the browser, and never stored in the pfSense config or system logs
+- **One-Time Private Keys:** A client's private key is kept in the pfSense config until its configuration is first viewed or exported, then deleted. It is never logged. Older revisions in pfSense's config history, and any config backups made in between, still contain it
 - **Typed-Name Confirmation:** Destructive operations (tunnel deletion) require the name to be typed in the browser and re-verified server-side
 - **Global Security Toggles:** Optional strict PSK enforcement and strict TLS validation on HA sync to prevent MITM attacks
-- **Rate Limiting:** All AJAX endpoints are rate-limited; returning HTTP 429 on excess
+- **Rate Limiting:** Generating keys, adding or deleting a peer, deleting a tunnel and running the Connectivity Doctor share a limit of 30 requests per 10 minutes and session
 - **Audit Logging:** All destructive and provisioning actions are written to the pfSense system log and the WG Suite audit trail
 
 ---
@@ -359,6 +365,9 @@ Full detail in [SECURITY.md](SECURITY.md).
 
 Unofficial community plugin. This project is not affiliated with or supported by Netgate or the pfSense project. Users should review the code before running it on production systems.
 
-License
+## License
 
-This project is licensed under the MIT License --- see the LICENSE file for details.
+This project is licensed under the MIT License. See [LICENSE](LICENSE).
+
+Source files that came from upstream keep the copyright and Apache-2.0 notice
+their author put in them.
