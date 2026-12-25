@@ -1902,10 +1902,27 @@ function wgx_allocate_ipv6($tun_name, $tun_base_ip, $prefix_len)
         $candidate_bin[15] = chr($i & 0xff);
         $candidate = inet_ntop($candidate_bin);
         if ($candidate !== false && !isset($used[$candidate])) {
-            return $candidate . "/" . $prefix_len;
+            // One host, as for IPv4: the tunnel's prefix would route the whole subnet to it.
+            return $candidate . "/128";
         }
     }
     return null;
+}
+
+/** Turn "10.0.0.2, fd00::2/128" into allowedips rows. Returns [] if any part is invalid. */
+function wgx_parse_ips(string $list): array
+{
+    $rows = [];
+    foreach (array_filter(array_map("trim", explode(",", $list))) as $ip) {
+        [$addr, $mask] = array_map("trim", explode("/", $ip, 2)) + [1 => null];
+        $max = is_ipaddrv6($addr) ? 128 : 32;
+        $mask ??= (string) $max;
+        if (!is_ipaddr($addr) || !ctype_digit($mask) || (int) $mask > $max) {
+            return [];
+        }
+        $rows[] = ["address" => $addr, "mask" => (string) (int) $mask, "descr" => ""];
+    }
+    return $rows;
 }
 
 function wgx_check_ip_conflicts($tun_name, array $proposed_ips)
@@ -3416,40 +3433,13 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                 exit();
             }
 
-            $assigned_ips = array_filter(
-                array_map("trim", explode(",", $assigned_raw))
-            );
-            $allowedips_array = [];
-            foreach ($assigned_ips as $assigned) {
-                if (strpos($assigned, "/") !== false) {
-                    $parts = explode("/", $assigned, 2);
-                    $addr = trim($parts[0]);
-                    $mask = (string) (int) trim($parts[1]);
-                } else {
-                    $addr = $assigned;
-                    $mask = "32";
-                }
-                if (!is_ipaddr($addr) || (int) $mask < 0 || (int) $mask > 128) {
-                    ob_end_clean();
-                    header("Content-Type: application/json");
-                    echo json_encode([
-                        "success" => false,
-                        "message" => "Invalid IP address or mask: {$assigned}",
-                    ]);
-                    exit();
-                }
-                $allowedips_array[] = [
-                    "address" => $addr,
-                    "mask" => $mask,
-                    "descr" => "",
-                ];
-            }
+            $allowedips_array = wgx_parse_ips($assigned_raw);
             if (empty($allowedips_array)) {
                 ob_end_clean();
                 header("Content-Type: application/json");
                 echo json_encode([
                     "success" => false,
-                    "message" => "At least one Assigned IP is required.",
+                    "message" => "Assigned IP must be one or more valid addresses, separated by commas: {$assigned_raw}",
                 ]);
                 exit();
             }

@@ -161,6 +161,25 @@ class Export(PhpTest):
         self.assertIn("error", r.output)
         self.assertEqual((r.writes, "privatekey" in r.peers["a"]), ([], True))
 
+    def test_assigned_ips(self):
+        for given, stored in {
+            "10.6.0.20": ["10.6.0.20/32"],
+            "10.6.0.20/32, fd00:6::20": ["10.6.0.20/32", "fd00:6::20/128"],
+            "10.6.0.20 / 24,fd00:6::/64": ["10.6.0.20/24", "fd00:6::/64"],
+            "": None, "10.6.0.20/33": None, "10.6.0.20/x": None, "fd00::1/129": None,
+            "10.6.0.20, nonsense": None,
+        }.items():
+            with self.subTest(given):
+                r = self.add(assignedip=given)
+                self.assertEqual(r.json["success"], stored is not None)
+                rows = r.peers["new"]["allowedips"]["row"] if stored else None
+                self.assertEqual(rows and [f"{x['address']}/{x['mask']}" for x in rows], stored)
+
+        cfg = config(peer("a", "fd00:7::2", "128"))
+        r = self.run_php(EXPORT, cfg, eval="""return
+            wgx_allocate_ipv6('tun_wg0', 'fd00:7::1', 64);""")
+        self.assertEqual(r.json, "fd00:7::3/128")
+
     def test_kill_and_disable_override_the_schedule(self):
         off = peer("night", enabled="no", wgx_schedule="nights", wgx_sched_off="1")
         r = self.post(config(off), "kill_peer", tun="tun_wg0", pubkey=key("n"))
