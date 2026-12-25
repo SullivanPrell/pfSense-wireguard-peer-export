@@ -2973,6 +2973,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 "success" => true,
                 "message" => "Peer connection dropped and disabled.",
             ]);
+            wgx_ha_maybe_sync();
             exit();
         }
 
@@ -3223,6 +3224,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 "success" => true,
                 "message" => "Provisioned {$processed} peers successfully.",
             ]);
+            wgx_ha_maybe_sync();
             exit();
         }
 
@@ -4305,6 +4307,7 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                 "success" => true,
                 "message" => "Successfully restored and injected {$processed} peers!",
             ]);
+            wgx_ha_maybe_sync();
             exit();
         }
     } catch (\Throwable $e) {
@@ -4495,6 +4498,7 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                 write_config(
                     "WG Suite: Purged Private Key after one-time view for peer '{$peer["descr"]}'"
                 );
+                wgx_ha_maybe_sync(); // the backup holds a copy of the key
             }
 
             ob_end_clean();
