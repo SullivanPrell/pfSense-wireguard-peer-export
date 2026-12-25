@@ -155,11 +155,16 @@ SSH into pfSense (option 8 for a shell) and install it:
 pkg add -fM /tmp/pfSense-pkg-wg-export-2.0.0.pkg
 ```
 
-Installing registers a maintenance job that runs every five minutes and enforces
-peer expiry dates, access schedules and data quotas. Peers whose expiry date has
-already passed are disabled on its first run. Up to and including 2.0.0 the
-package never registered that job, so check for expired peers that are still in
-use before upgrading.
+Installing registers a maintenance job that runs every five minutes. Up to and
+including 2.0.0 the package never registered it, so upgrading starts enforcing
+limits that were only recorded until now. Its first run cuts off:
+
+- peers whose expiry date has passed, or that are outside their access schedule;
+- peers over their data quota, **100 GB by default for every peer that is not
+  exempt**, counted since the tunnel last came up;
+- `ad_sync:` peers whose user is not an enabled local pfSense account.
+
+Check for such peers that are still in use before you upgrade.
 
 Every release is built by [a GitHub Action](.github/workflows/release.yml) that
 runs the full test suite, builds twice to confirm the output is reproducible,
