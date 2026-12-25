@@ -2,6 +2,7 @@
 
 import io
 import re
+import tempfile
 import unittest
 import zipfile
 
@@ -10,8 +11,8 @@ from wgxtest import EXPORT, HOOKS, PhpTest, config, key, peer
 
 
 class Export(PhpTest):
-    def post(self, cfg: dict, action: str, **fields):
-        return self.run_php(EXPORT, cfg, post={"action": action, **fields})
+    def post(self, cfg: dict, action: str, files: dict | None = None, **fields):
+        return self.run_php(EXPORT, cfg, post={"action": action, **fields}, files=files or {})
 
     def add(self, cfg: dict | None = None, **fields):
         cfg = cfg or config()
@@ -179,6 +180,44 @@ class Export(PhpTest):
         r = self.run_php(EXPORT, cfg, eval="""return
             wgx_allocate_ipv6('tun_wg0', 'fd00:7::1', 64);""")
         self.assertEqual(r.json, "fd00:7::3/128")
+
+    def test_csv_import_follows_the_add_peer_rules(self):
+        cfg = config(peer("old", "10.6.0.10"), peer("off", "10.6.0.13", enabled="no"))
+        cfg["installedpackages"]["wireguard"]["tunnels"]["item"][0]["wgx_peer_limit"] = "4"
+        r = self.post(cfg, "bulk_csv", tun="tun_wg0", csv_data="\r\n".join([
+            "Name, IP", "", "Al\x07ice, 10.6.0.11/24", "taken, 10.6.0.10", "twice, 10.6.0.11",
+            "v6, fd00:6::2", "third, 10.6.0.12", "over, 10.6.0.14"]))
+        self.assertTrue(r.json["success"], r.output)
+        self.assertEqual(list(r.peers), ["old", "off", "Alice", "v6", "third"])
+        row = {n: p["allowedips"]["row"][0] for n, p in r.peers.items()}
+        self.assertEqual((row["Alice"]["mask"], row["v6"]["mask"]), ("32", "128"))
+        self.assertEqual(r.peers["v6"]["persistentkeepalive"], "25")
+        skipped = r.json["message"].split("Skipped:\n")[1].split("\n")
+        self.assertEqual([x.split(":")[0] for x in skipped], ["Name", "taken", "twice", "over"])
+        self.assertIn(["wg_tunnel_sync", ["tun_wg0"]], r.calls)
+
+        r = self.post(cfg, "bulk_csv", tun="tun_wg0; id", csv_data="x, 10.6.0.50")
+        self.assertEqual((r.json["success"], r.writes, r.wg), (False, [], []))
+
+    def test_restore_takes_back_a_bulk_export(self):
+        both = peer("dual", privatekey=key("P"), presharedkey=key("K"))
+        both["allowedips"]["row"].append({"address": "fd00:6::10", "mask": "128"})
+        cfg = config(both, peer("clash", "10.6.0.11", privatekey=key("Q")))
+        archive = self.run_php(EXPORT, cfg, get={"action": "bulk_export"}).sent
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(archive)
+            f.flush()
+            r = self.post(config(peer("new", "10.6.0.11")), "restore_tar", tun="tun_wg0",
+                          files={"backup_file": {"tmp_name": f.name, "error": 0}})
+        self.assertTrue(r.json["success"], r.output)
+        self.assertEqual(list(r.peers), ["new", "dual"])
+        dual = r.peers["dual"]
+        self.assertEqual([f"{x['address']}/{x['mask']}" for x in dual["allowedips"]["row"]],
+                         ["10.6.0.10/32", "fd00:6::10/128"])
+        self.assertEqual({k: dual[k] for k in ("publickey", "privatekey", "presharedkey")},
+                         {k: both[k] for k in ("publickey", "privatekey", "presharedkey")})
+        self.assertIn("clash: 10.6.0.11/32 is already assigned", r.json["message"])
+        self.assertIn(["wg_tunnel_sync", ["tun_wg0"]], r.calls)
 
     def test_kill_and_disable_override_the_schedule(self):
         off = peer("night", enabled="no", wgx_schedule="nights", wgx_sched_off="1")

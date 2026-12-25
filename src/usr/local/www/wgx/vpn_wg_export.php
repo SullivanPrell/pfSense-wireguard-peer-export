@@ -1925,10 +1925,79 @@ function wgx_parse_ips(string $list): array
     return $rows;
 }
 
-function wgx_check_ip_conflicts($tun_name, array $proposed_ips)
+/**
+ * Add imported peers to a tunnel, under the same rules as Add Peer.
+ *
+ * @param array $candidates Peer records with "descr", keys and "allowedips"
+ * @return array [number added, reasons the others were refused]
+ */
+function wgx_import_peers(string $tun, array $candidates): array
+{
+    $limit = 0;
+    foreach (wgx_get_config_array("tunnel") as $t) {
+        if (($t["name"] ?? "") === $tun) {
+            $limit = (int) ($t["wgx_peer_limit"] ?? 0);
+        }
+    }
+
+    $a_peers = wgx_get_config_array("peer");
+    $added = 0;
+    $refused = [];
+    $rules_dropped = false;
+    foreach ($candidates as $new) {
+        $new["descr"] = substr(preg_replace('/[\x00-\x1F\x7F]/', "", $new["descr"]), 0, 128);
+        $on_tunnel = array_filter($a_peers, fn($p) => ($p["tun"] ?? "") === $tun);
+        $enabled = array_filter($on_tunnel, fn($p) => ($p["enabled"] ?? "no") === "yes");
+
+        if (empty($new["allowedips"]["row"])) {
+            $why = "invalid IP address";
+        } elseif (!wgx_key_valid($new["publickey"]) || ($new["presharedkey"] !== "" && !wgx_key_valid($new["presharedkey"]))) {
+            $why = "invalid or missing key";
+        } elseif (in_array($new["publickey"], array_column($on_tunnel, "publickey"), true)) {
+            $why = "its public key is already on this tunnel";
+        } elseif ($limit > 0 && count($enabled) >= $limit) {
+            $why = "the tunnel's limit of {$limit} peers is reached";
+        } else {
+            $why = implode("; ", wgx_check_ip_conflicts($tun, $new["allowedips"]["row"], $a_peers));
+        }
+        if ($why !== "") {
+            $refused[] = "{$new["descr"]}: {$why}";
+            continue;
+        }
+
+        $new += [
+            "enabled" => "yes",
+            "tun" => $tun,
+            "dynamic" => "yes",
+            "endpoint" => "",
+            "port" => "",
+            "keepalive" => "25",
+            "persistentkeepalive" => "25", // the one the WireGuard package reads
+        ];
+        $rules_dropped = wgx_drop_tier_rules($new) || $rules_dropped;
+        $a_peers[] = $new;
+        $added++;
+    }
+
+    if ($added > 0) {
+        config_set_path("installedpackages/wireguard/peers/item", $a_peers);
+        write_config("WG Suite: Imported {$added} peer(s) on tunnel '{$tun}'");
+        wgx_audit_log("Imported {$added} peer(s) on tunnel {$tun}");
+        if ($rules_dropped) {
+            filter_configure();
+        }
+        sync_package("wireguard");
+        wgx_kernel_sync([$tun]);
+        wgx_ha_maybe_sync();
+    }
+    return [$added, $refused];
+}
+
+/** @param array|null $peers Peers to check against, by default the saved ones */
+function wgx_check_ip_conflicts($tun_name, array $proposed_ips, ?array $peers = null)
 {
     $conflicts = [];
-    foreach (wgx_get_config_array("peer") as $p) {
+    foreach ($peers ?? wgx_get_config_array("peer") as $p) {
         if (!is_array($p) || ($p["tun"] ?? "") !== $tun_name) {
             continue;
         }
@@ -3031,12 +3100,12 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
             $csvData = trim($_POST["csv_data"] ?? "");
             $tunName = trim($_POST["tun"] ?? "");
 
-            if (empty($csvData) || empty($tunName)) {
+            if (empty($csvData) || !in_array($tunName, wgx_valid_tunnel_names(), true)) {
                 ob_end_clean();
                 header("Content-Type: application/json");
                 echo json_encode([
                     "success" => false,
-                    "message" => "Missing data.",
+                    "message" => "Missing data or unknown tunnel.",
                 ]);
                 exit();
             }
@@ -3044,122 +3113,31 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
             // Clean Windows \r\n line endings which can corrupt IP parsing
             $csvData = str_replace(["\r\n", "\r"], "\n", $csvData);
             $lines = explode("\n", $csvData);
-            $processed = 0;
-            $a_peers = wgx_get_config_array("peer");
-
+            $candidates = [];
             foreach ($lines as $line) {
                 $cols = str_getcsv(trim($line));
                 if (count($cols) >= 2) {
-                    $descr = trim($cols[0]);
-                    $ip = trim($cols[1]);
-
-                    $ip_parts = explode("/", $ip);
-                    if (is_ipaddr($ip_parts[0])) {
-                        $pair = wgx_gen_keypair($wg_bin);
-                        $psk = wgx_gen_psk_key($wg_bin);
-
-                        if (!empty($pair["pub"])) {
-                            $new_peer = [
-                                "enabled" => "yes",
-                                "tun" => $tunName,
-                                "descr" => $descr,
-                                "dynamic" => "yes",
-                                "endpoint" => "",
-                                "port" => "",
-                                "keepalive" => "25",
-                                "publickey" => $pair["pub"],
-                                "privatekey" => $pair["priv"],
-                                "key_created" => time(),
-                                "presharedkey" => $psk,
-                                "allowedips" => [
-                                    "row" => [
-                                        [
-                                            "address" => $ip_parts[0],
-                                            "mask" => "32",
-                                            "descr" => "",
-                                        ],
-                                    ],
-                                ],
-                            ];
-                            $a_peers[] = $new_peer;
-                            $processed++;
-
-                            // === INSTANT KERNEL INJECTION (MIRRORING ADD_PEER) ===
-                            $wg_args = ["set", $tunName, "peer", $pair["pub"]];
-                            if (!empty($psk)) {
-                                $tmp_psk = tempnam(
-                                    sys_get_temp_dir(),
-                                    "wg_psk_"
-                                );
-                                file_put_contents($tmp_psk, $psk);
-                                chmod($tmp_psk, 0600);
-                                $wg_args[] = "preshared-key";
-                                $wg_args[] = $tmp_psk;
-                            }
-                            $wg_args[] = "persistent-keepalive";
-                            $wg_args[] = "25";
-                            $wg_args[] = "allowed-ips";
-                            $wg_args[] = $ip_parts[0] . "/32";
-
-                            wgx_wg_exec($wg_bin, $wg_args);
-                            if (isset($tmp_psk)) {
-                                @unlink($tmp_psk);
-                            }
-                        }
-                    }
+                    $pair = wgx_gen_keypair($wg_bin);
+                    $candidates[] = [
+                        "descr" => trim($cols[0]),
+                        "publickey" => $pair["pub"] ?? "",
+                        "privatekey" => $pair["priv"] ?? "",
+                        "key_created" => time(),
+                        "presharedkey" => wgx_gen_psk_key($wg_bin),
+                        // One host per line, whatever prefix it was written with.
+                        "allowedips" => ["row" => wgx_parse_ips(explode("/", $cols[1])[0])],
+                    ];
                 }
             }
-
-            if ($processed > 0) {
-                global $config;
-                if (function_exists("config_set_path")) {
-                    config_set_path(
-                        "installedpackages/wireguard/peers/item",
-                        $a_peers
-                    );
-                } else {
-                    if (
-                        !isset(
-                            $config["installedpackages"]["wireguard"]["peers"]["item"]
-                        )
-                    ) {
-                        $config["installedpackages"]["wireguard"]["peers"]["item"] = [];
-                    }
-                    $config["installedpackages"]["wireguard"]["peers"]["item"] = $a_peers;
-                }
-
-                write_config(
-                    "WG Export Tool: Provisioned {$processed} peers on tunnel '{$tunName}'"
-                );
-                $operator = $_SESSION["Username"] ?? "unknown";
-                syslog(
-                    LOG_NOTICE,
-                    "WireGuard Export Tool: {$processed} peers provisioned on '{$tunName}' by {$operator}"
-                );
-
-                sync_package("wireguard");
-                @include_once "/usr/local/pkg/wireguard/includes/wg_globals.inc";
-                @include_once "/usr/local/pkg/wireguard/includes/wg.inc";
-                @include_once "/usr/local/pkg/wireguard/includes/wg_service.inc";
-
-                if (function_exists("wg_resync")) {
-                    wg_resync($tun_name, true);
-                } elseif (function_exists("setup_wg")) {
-                    setup_wg();
-                }
-                if (function_exists("clear_subsystem_dirty")) {
-                    clear_subsystem_dirty("wireguard");
-                }
-                @unlink("/tmp/wireguard.dirty");
-            }
+            [$added, $refused] = wgx_import_peers($tunName, $candidates);
 
             ob_end_clean();
             header("Content-Type: application/json");
             echo json_encode([
-                "success" => true,
-                "message" => "Provisioned {$processed} peers successfully.",
+                "success" => $added > 0,
+                "message" => "Provisioned {$added} peers."
+                    . ($refused ? "\n\nSkipped:\n" . implode("\n", $refused) : ""),
             ]);
-            wgx_ha_maybe_sync();
             exit();
         }
 
@@ -4076,11 +4054,7 @@ Here is your WireGuard VPN configuration for: {$peer_name}
             }
 
             $conf_files = glob($extract_dir . "/*.conf");
-            $processed = 0;
-            $a_peers = wgx_get_config_array("peer");
-            $wg_bin_path = is_executable("/usr/local/bin/wg")
-                ? "/usr/local/bin/wg"
-                : "/usr/bin/wg";
+            $candidates = [];
 
             foreach ($conf_files as $file) {
                 $filename = basename($file, ".conf");
@@ -4105,11 +4079,7 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                         $privkey = trim($m[1]);
                     }
                     if (
-                        preg_match(
-                            "/^\s*Address\s*=\s*([^,\s\/]+)/i",
-                            $line,
-                            $m
-                        )
+                        preg_match('/^\s*Address\s*=\s*(.+)$/i', $line, $m)
                     ) {
                         $ip = trim($m[1]);
                     }
@@ -4123,65 +4093,23 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                     $peer_name = preg_replace('/_\d+$/', "", $filename);
                 }
 
-                // Clean up placeholder private keys
-                if ($privkey === "<INSERT_PRIVATE_KEY_HERE>") {
+                // Exported after its one-time view, the file holds a placeholder.
+                if (!wgx_key_valid($privkey)) {
                     $privkey = "";
                 }
 
                 // Mathematically derive the Public Key if not explicitly provided in older backups
                 if (empty($pubkey) && !empty($privkey)) {
-                    $pubkey = wgx_derive_public($wg_bin_path, $privkey);
+                    $pubkey = wgx_derive_public($wg_bin, $privkey);
                 }
 
-                // Reject anything that doesn't look like a WireGuard key and
-                // a real IP before it reaches the config or the kernel.
-                if (!preg_match('/^[A-Za-z0-9+\/]{43}=$/', $pubkey) || !is_ipaddr($ip)) {
-                    continue;
-                }
-                if (!empty($pubkey) && !empty($ip)) {
-                    $new_peer = [
-                        "enabled" => "yes",
-                        "tun" => $tunName,
-                        "descr" => $peer_name,
-                        "dynamic" => "yes",
-                        "endpoint" => "",
-                        "port" => "",
-                        "keepalive" => "25",
-                        "publickey" => $pubkey,
-                        "privatekey" => $privkey,
-                        "presharedkey" => $psk,
-                        "allowedips" => [
-                            "row" => [
-                                [
-                                    "address" => $ip,
-                                    "mask" => "32",
-                                    "descr" => "",
-                                ],
-                            ],
-                        ],
-                    ];
-                    $a_peers[] = $new_peer;
-                    $processed++;
-
-                    // === INSTANT KERNEL INJECTION ===
-                    $wg_args = ["set", $tunName, "peer", $pubkey];
-                    if (!empty($psk)) {
-                        $tmp_psk = tempnam(sys_get_temp_dir(), "wg_psk_");
-                        file_put_contents($tmp_psk, $psk);
-                        chmod($tmp_psk, 0600);
-                        $wg_args[] = "preshared-key";
-                        $wg_args[] = $tmp_psk;
-                    }
-                    $wg_args[] = "persistent-keepalive";
-                    $wg_args[] = "25";
-                    $wg_args[] = "allowed-ips";
-                    $wg_args[] = $ip . "/32";
-                    wgx_wg_exec($wg_bin_path, $wg_args);
-                    if (isset($tmp_psk)) {
-                        @unlink($tmp_psk);
-                        unset($tmp_psk);
-                    }
-                }
+                $candidates[] = [
+                    "descr" => $peer_name,
+                    "publickey" => $pubkey,
+                    "privatekey" => $privkey,
+                    "presharedkey" => $psk,
+                    "allowedips" => ["row" => wgx_parse_ips($ip)],
+                ];
             }
 
             // Cleanup temp directory safely
@@ -4193,29 +4121,16 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                 @rmdir($extract_dir);
             }
 
-            if ($processed > 0) {
-                global $config;
-                if (function_exists("config_set_path")) {
-                    config_set_path(
-                        "installedpackages/wireguard/peers/item",
-                        $a_peers
-                    );
-                } else {
-                    $config["installedpackages"]["wireguard"]["peers"]["item"] = $a_peers;
-                }
-                write_config(
-                    "WG Suite: Restored {$processed} peers from backup."
-                );
-                sync_package("wireguard");
-            }
+            [$added, $refused] = wgx_import_peers($tunName, $candidates);
 
             ob_end_clean();
             header("Content-Type: application/json");
             echo json_encode([
-                "success" => true,
-                "message" => "Successfully restored and injected {$processed} peers!",
+                "success" => $added > 0,
+                "message" => "Restored {$added} peers."
+                    . ($added ? " The archive does not hold access policies, schedules or expiry dates, so they have full access." : "")
+                    . ($refused ? "\n\nSkipped:\n" . implode("\n", $refused) : ""),
             ]);
-            wgx_ha_maybe_sync();
             exit();
         }
     } catch (\Throwable $e) {
