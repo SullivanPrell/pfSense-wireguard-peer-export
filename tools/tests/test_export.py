@@ -5,6 +5,7 @@ import re
 import tempfile
 import unittest
 import zipfile
+from html.parser import HTMLParser
 
 import build
 from wgxtest import EXPORT, HOOKS, PhpTest, config, key, peer
@@ -218,6 +219,15 @@ class Export(PhpTest):
                          {k: both[k] for k in ("publickey", "privatekey", "presharedkey")})
         self.assertIn("clash: 10.6.0.11/32 is already assigned", r.json["message"])
         self.assertIn(["wg_tunnel_sync", ["tun_wg0"]], r.calls)
+
+    def test_row_buttons_are_valid_html(self):
+        handlers = []
+        parser = HTMLParser()
+        parser.handle_starttag = lambda tag, attrs: handlers.append(dict(attrs).get("onclick") or "")
+        parser.feed(self.run_php(EXPORT, config(peer("O'Neil \"x\"")))
+                    .output)
+        ping = [h for h in handlers if h.startswith("pingPeer(")]
+        self.assertEqual(ping, ['pingPeer("10.6.0.10\\/32", "O\'Neil \\"x\\"", this)'])
 
     def test_kill_and_disable_override_the_schedule(self):
         off = peer("night", enabled="no", wgx_schedule="nights", wgx_sched_off="1")

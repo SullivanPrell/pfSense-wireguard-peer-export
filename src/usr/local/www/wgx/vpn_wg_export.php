@@ -2984,14 +2984,12 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
         // === 4.I. POST: rotate_keys ===
         if ($_POST["action"] === "ping_peer") {
             if (!csrf_check(false)) { ob_end_clean(); header("Content-Type: application/json"); echo json_encode(["success"=>false,"message"=>"CSRF failed"]); exit(); }
-            $ping_ip = trim($_POST["peer_ip"] ?? "");
-            if (empty($ping_ip) || !is_ipaddr($ping_ip)) {
+            $ping_ip = explode("/", trim($_POST["peer_ip"] ?? ""))[0];
+            if (!is_ipaddr($ping_ip)) {
                 ob_end_clean(); header("Content-Type: application/json");
                 echo json_encode(["success"=>false,"message"=>"Invalid IP address."]);
                 exit();
             }
-            // Sanitise - only allow plain IPs, strip CIDR if present
-            $ping_ip = explode('/', $ping_ip)[0];
             $output = [];
             $ping_cmd = is_ipaddrv6($ping_ip) ? 'ping6' : 'ping';
             // FreeBSD ping's -W is in MILLISECONDS (Linux uses seconds);
@@ -5501,7 +5499,7 @@ then come back here to provision peers.
                                     <button class="btn btn-xs btn-rot" onclick="rotateKeys(<?= $idx ?>, <?= $json_name ?>)" title="Rotate Keys"><i class="fa fa-refresh"></i></button>
                                     <button class="btn btn-xs btn-primary" onclick="openEmailModal(<?= $idx ?>, <?= $json_name ?>, <?= $json_email ?>)" title="Email Config"><i class="fa fa-envelope"></i></button>
                                     <button class="btn btn-xs btn-warning" onclick="killPeer(<?= $json_tun ?>, <?= $json_pubkey ?>)" title="Kill Connection"><i class="fa fa-bolt"></i></button>
-                                    <button class="btn btn-xs btn-default" onclick="pingPeer(<?= json_encode(implode(',', $ip_parts)) ?>, <?= $json_name ?>, this)" title="Ping Peer"><i class="fa fa-wifi"></i></button>
+                                    <button class="btn btn-xs btn-default" onclick="pingPeer(<?= htmlspecialchars(json_encode(implode(',', $ip_parts)), ENT_QUOTES, 'UTF-8') ?>, <?= $json_name ?>, this)" title="Ping Peer"><i class="fa fa-wifi"></i></button>
                                     <button class="btn btn-xs btn-default" onclick="wgxOpenDoctor(<?= $idx ?>, <?= $json_name ?>)" title="Connectivity Doctor"><i class="fa fa-stethoscope"></i></button>
                                     <button class="btn btn-xs btn-danger" onclick="deletePeer(<?= $idx ?>, <?= $json_name ?>)" title="Delete Peer"><i class="fa fa-trash"></i></button>
                                     </td>
