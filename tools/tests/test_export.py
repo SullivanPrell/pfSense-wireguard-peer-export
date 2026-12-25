@@ -2,9 +2,9 @@
 
 import io
 import re
+import tarfile
 import tempfile
 import unittest
-import zipfile
 from html.parser import HTMLParser
 
 import build
@@ -151,9 +151,9 @@ class Export(PhpTest):
         cfg = config(peer("a", privatekey=key("P")), peer("b", "10.6.0.11", privatekey=key("Q")),
                      peer("c", "10.6.0.12", privatekey=key("R"), tun="gone"))
         r = self.run_php(EXPORT, cfg, get={"action": "bulk_export", "selected_peers": "0,2"})
-        with zipfile.ZipFile(io.BytesIO(r.sent)) as z:
-            self.assertEqual(z.namelist(), ["a_0.conf"])
-            self.assertIn(b"PrivateKey = " + key("P").encode(), z.read("a_0.conf"))
+        with tarfile.open(fileobj=io.BytesIO(r.sent)) as t:
+            self.assertEqual([m.name for m in t if m.isfile()], ["./a_0.conf"])
+            self.assertIn(b"PrivateKey = " + key("P").encode(), t.extractfile("./a_0.conf").read())
         self.assertEqual({n: "privatekey" in p for n, p in r.peers.items()},
                          {"a": False, "b": True, "c": True})  # c was not in the archive
         self.assertEqual(len(r.writes), 1)

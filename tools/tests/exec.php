@@ -38,6 +38,7 @@ function redirect(string $file): string {
         '/var/db/' => "$tmp/", "'/var/db'" => "'$tmp'", '/tmp/' => "$tmp/",
         "'/usr/local/pkg/wgexport.inc'" => "'$tmp/wgexport.inc'",
         "'/usr/local/www/wgx'" => "'$tmp'",
+        'class_exists("ZipArchive")' => 'false', // pfSense's PHP has no zip extension
     ]));
     return $out;
 }

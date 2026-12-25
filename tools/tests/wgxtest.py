@@ -78,7 +78,8 @@ class PhpTest(unittest.TestCase):
                 ["php", str(Path(__file__).with_name("exec.php"))],
                 input=json.dumps({"file": file, "cfg": cfg, **request}).encode(),
                 capture_output=True,
-                env={**os.environ, "WGX_TEST_DIR": tmp, **(env or {})},
+                # COPYFILE_DISABLE: macOS tar would add ._ files that FreeBSD's does not.
+                env={**os.environ, "COPYFILE_DISABLE": "1", "WGX_TEST_DIR": tmp, **(env or {})},
             )
             result = Path(tmp, "result.json")
             self.assertTrue(result.is_file(), p.stderr)
