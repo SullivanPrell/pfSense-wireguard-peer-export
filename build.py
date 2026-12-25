@@ -4,7 +4,7 @@ Build a pfSense/FreeBSD .pkg from the src/ tree.
 
 A pfSense package is an xz-compressed tar containing, in order:
 
-    +COMPACT_MANIFEST   package metadata (no file list)
+    +COMPACT_MANIFEST   package metadata (no file list or scripts)
     +MANIFEST           metadata + {path: "1$<sha256>"} for every file
     /absolute/paths...  the payload, stored with a leading slash
     /directories/       directory entries the package owns
@@ -92,7 +92,9 @@ def build_manifests(files: list[tuple[str, Path]]) -> tuple[bytes, bytes]:
     meta = json.loads(METADATA.read_text())
     meta["flatsize"] = sum(p.stat().st_size for _, p in files)
 
-    compact = json.dumps(meta, separators=(",", ":")).encode()
+    # pkg's own compact manifests carry neither the file list nor the scripts.
+    compact = json.dumps({k: v for k, v in meta.items() if k != "scripts"},
+                         separators=(",", ":")).encode()
 
     full = dict(meta)
     full["files"] = {install: "1$" + sha256(p) for install, p in files}

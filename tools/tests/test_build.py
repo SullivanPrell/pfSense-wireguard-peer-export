@@ -4,14 +4,12 @@ import contextlib
 import io
 import json
 import lzma
-import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-import build  # noqa: E402
+import build
 
 
 def repack(edit) -> bytes:

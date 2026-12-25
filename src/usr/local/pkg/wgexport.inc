@@ -180,6 +180,12 @@ function wgx_install(): void
 
 function wgx_deinstall(): void
 {
+    // pkg also runs this for the outgoing version during an upgrade, where
+    // removing the over-quota block rule would let throttled peers back in.
+    if (getenv('PKG_UPGRADE') === 'true') {
+        return;
+    }
+
     // Remove cron job
     wgx_configure_cron(false);
 

@@ -61,12 +61,8 @@
             <match>wgx/vpn_wg_credits.php*</match>
         </item>
     </privileges>
-    <menu>
-        <name>WG Suite</name>
-        <tooltiptext>WireGuard Enterprise Provisioning and Export Suite</tooltiptext>
-        <section>VPN</section>
-        <url>/wgx/vpn_wg_export.php</url>
-    </menu>
+    <!-- The menu entry comes from share/pfSense/menu/wgexport.xml, which pfSense
+    reads directly. Declaring it here too would show it twice. -->
     <custom_php_install_command>
         <![CDATA[wgx_install();]]>
     </custom_php_install_command>

@@ -54,9 +54,9 @@ render:
 	python3 tools/render-check/drive.py src "$$base"; \
 	rc=$$?; rm -rf "$$base"; exit $$rc
 
-## unit: check the package verifier
+## unit: test the package verifier, and the PHP handlers against a stub pfSense
 unit:
-	@python3 -B -m unittest discover -s tools/tests
+	@PYTHONPATH=. python3 -B -m unittest discover -s tools/tests
 
 ## test: run every check — lint, structure, call graph, render, unit
 test: lint check callgraph render unit

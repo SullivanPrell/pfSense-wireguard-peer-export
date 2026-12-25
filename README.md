@@ -160,6 +160,12 @@ SSH into pfSense (option 8 for a shell) and install it:
 pkg add -fM /tmp/pfSense-pkg-wg-export-2.0.0.pkg
 ```
 
+Installing registers a maintenance job that runs every five minutes and enforces
+peer expiry dates, access schedules and data quotas. Peers whose expiry date has
+already passed are disabled on its first run. Up to and including 2.0.0 the
+package never registered that job, so check for expired peers that are still in
+use before upgrading.
+
 Every release is built by [a GitHub Action](.github/workflows/release.yml) that
 runs the full test suite, builds twice to confirm the output is reproducible,
 and refuses to publish if it is not. The `sha256` is in the release notes.
