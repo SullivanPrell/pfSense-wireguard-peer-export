@@ -2217,20 +2217,6 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 }
                 $settings["webhook_events"] = implode(",", $wh_events) ?: "expiry,rotation,quota";
 
-                // === WebSocket Transport global defaults ===
-            $settings["ws_default_remote_port"] = (int)($_POST["ws_default_remote_port"] ?? 443);
-            $settings["ws_default_path"]        = trim($_POST["ws_default_path"] ?? "/tunnel");
-            $settings["ws_default_tls"]         =
-                isset($_POST["ws_default_tls"]) && $_POST["ws_default_tls"] === "true"
-                ? "true" : "false";
-            $settings["ws_default_reconnect"]   = max(1, (int)($_POST["ws_default_reconnect"] ?? 5));
-            $settings["ws_default_hs_timeout"]  = max(5, (int)($_POST["ws_default_hs_timeout"] ?? 10));
-            // Sanitise path: strip CR/LF, enforce leading slash
-            $settings["ws_default_path"] = str_replace(["\r", "\n"], "", $settings["ws_default_path"]);
-            if ($settings["ws_default_path"] === "" || $settings["ws_default_path"][0] !== "/") {
-                $settings["ws_default_path"] = "/tunnel";
-            }
-
             wgx_save_settings($settings);
             syslog(LOG_NOTICE, "WGX Export Tool: Global Settings saved.");
             wgx_audit_log("Global settings saved");
@@ -3139,8 +3125,6 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
             exit();
         }
 
-        // === 4.K.5 POST: email_ws_bundle — email the WS peer bundle as attachment ===
-
         // === 4.L. POST: email_peer ===
         if ($_POST["action"] === "email_peer") {
             if (!csrf_check(false)) {
@@ -3894,7 +3878,6 @@ Here is your WireGuard VPN configuration for: {$peer_name}
             $audit_msg = "Peer provisioned: '{$descr}' on tunnel {$tun_name}"
                 . " IP={$assignedip}"
                 . " tier={$peer_tier}"
-                . ($peer_transport === 'websocket' ? ' transport=websocket' : '')
                 . (!empty($verify_warnings) ? ' WARNINGS=' . implode(';', $verify_warnings) : '');
             syslog(LOG_NOTICE, "WG Suite: {$audit_msg}");
             wgx_audit_log($audit_msg);
@@ -4328,8 +4311,6 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
             echo json_encode($resp);
             exit();
         }
-
-        // === 4.Q.5 GET: download_ws_bundle — peer WebSocket bundle zip ===
 
         // === 4.R. GET: get_peer_bw — live bandwidth poll ===
         if (
@@ -7727,9 +7708,6 @@ tr[class^='treegrid-parent-'] {
             emailField.value = storedEmail;
             if (prefillNote) prefillNote.style.display = storedEmail ? '' : 'none';
 
-            // Every peer uses standard UDP transport, so the SMTP path is always
-            // available. This used to branch on a WebSocket flag that hid the
-            // send button; with WS transport gone there is nothing to hide.
             var emailFieldRow = document.getElementById('emailTarget') ? document.getElementById('emailTarget').closest('.form-group') : null;
             var smtpNotice = document.getElementById('emailSmtpNotice');
             var sendBtn = document.getElementById('btnSendMail');

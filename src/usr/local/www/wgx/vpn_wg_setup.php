@@ -640,7 +640,7 @@ if ($_POST && isset($_POST['deploy_all'])) {
     $savemsg  = "Deployment Complete! Interface {$tun_iface} created. IPv4: {$wg_ip}/{$wg_mask}{$v6_info}. Routing and NAT applied.{$ospf_msg}";
 
     // ── Success — Post-Redirect-Get so a reload doesn't re-deploy ─
-    // The rc.restart_webgui and any WS server start run in a shutdown
+    // The rc.restart_webgui runs in a shutdown
     // hook below, AFTER the response has been flushed to the browser —
     // eliminates the perceived spinner-lockup.
     wgx_deploy_end:
@@ -888,16 +888,16 @@ Requires the pfSense FRR package to be installed.
         function wgxSetStep(id, state, detail) {
             var li = document.querySelector('#wgxStepList li[data-id="' + id + '"]');
             if (!li) {
-                // WS-only steps are not in the initial list — append them.
-                var wsLabels = {
+                // Not every step is in the initial list — append those that are not.
+                var extraLabels = {
                     commit: 'Final Configuration Commit'
                 };
-                if (!wsLabels[id]) { return; }
+                if (!extraLabels[id]) { return; }
                 li = document.createElement('li');
                 li.dataset.id = id;
                 li.className  = 'wgx-step wgx-pending';
                 li.innerHTML  = '<span class="wgx-icon"></span>' +
-                                '<span class="wgx-label">' + wsLabels[id] + '</span>' +
+                                '<span class="wgx-label">' + extraLabels[id] + '</span>' +
                                 '<span class="wgx-detail"></span>';
                 document.getElementById('wgxStepList').appendChild(li);
             }
