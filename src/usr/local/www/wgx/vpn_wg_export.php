@@ -1097,6 +1097,25 @@ function wgx_tier_rules(string $tier, string $target, string $iface, string $des
     return $rules;
 }
 
+/** Drop a peer's tier rules. Returns true if the caller has to save and reload. */
+function wgx_drop_tier_rules(array $peer): bool
+{
+    $rows = $peer["allowedips"]["row"] ?? [];
+    $ips = array_column(isset($rows["address"]) ? [$rows] : $rows, "address");
+    $iface = wgx_tunnel_iface($peer["tun"] ?? "");
+    $rules = config_get_path("filter/rule", []);
+    $kept = array_filter($rules, fn($r) => !(
+        strpos($r["descr"] ?? "", "Zero-Trust [") === 0 &&
+        ($r["interface"] ?? "") === $iface &&
+        in_array(explode("/", $r["source"]["address"] ?? "")[0], $ips, true)
+    ));
+    if (count($kept) === count($rules)) {
+        return false;
+    }
+    config_set_path("filter/rule", array_values($kept));
+    return true;
+}
+
 function wgx_valid_tunnel_names()
 {
     $tunnels = wgx_get_config_array("tunnel");
@@ -2533,6 +2552,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 wgx_wg_exec($wg_bin, ["set", $tun, "peer", $pubkey, "remove"]);
             }
 
+            $rules_dropped = wgx_drop_tier_rules($a_peers[$idx]);
             unset($a_peers[$idx]);
             $a_peers = array_values($a_peers);
 
@@ -2548,6 +2568,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
 
             write_config("WG Suite: Permanently deleted peer '{$del_descr}'");
             wgx_audit_log("Permanently deleted peer '{$del_descr}' (pubkey " . substr($pubkey, 0, 12) . "...)");
+            if ($rules_dropped) {
+                filter_configure();
+            }
             sync_package("wireguard");
 
             @include_once "/usr/local/pkg/wireguard/includes/wg_globals.inc";
@@ -2795,6 +2818,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
             }
             $a_peers = wgx_get_config_array("peer");
             $affected_tuns = [];
+            $rules_dropped = false;
             foreach ($idxs as $i) {
                 if (!isset($a_peers[$i])) {
                     continue;
@@ -2811,6 +2835,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                             "remove",
                         ]);
                     }
+                    $rules_dropped = wgx_drop_tier_rules($a_peers[$i]) || $rules_dropped;
                     unset($a_peers[$i]);
                     if ($tun) {
                         $affected_tuns[$tun] = true;
@@ -2869,6 +2894,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 "WG Suite: Bulk action '{$sub}' on " . count($idxs) . " peer(s)"
             );
             wgx_audit_log("Bulk action '{$sub}' applied to " . count($idxs) . " peer(s)");
+            if ($rules_dropped) {
+                filter_configure();
+            }
             sync_package("wireguard");
             wgx_kernel_sync(array_keys($affected_tuns));
             ob_end_clean();
@@ -3805,8 +3833,10 @@ Here is your WireGuard VPN configuration for: {$peer_name}
             }
 
             // === ENTERPRISE ZERO-TRUST FIREWALL ENGINE ===
+            // The address may still carry rules from a peer removed outside WG Suite.
+            $rules_dropped = wgx_drop_tier_rules($new_peer);
             $new_zt_rules = wgx_tier_rules($peer_tier, $peer_target, $tun_iface, $descr, $allowedips_array);
-            if (!empty($new_zt_rules)) {
+            if ($rules_dropped || !empty($new_zt_rules)) {
                 // Prepend, so they are evaluated before the tunnel's allow-all rule.
                 config_set_path("filter/rule", array_merge($new_zt_rules, config_get_path("filter/rule", [])));
                 write_config("WGX: Auto-deployed Zero-Trust firewall policies for {$descr}");

@@ -60,6 +60,27 @@ class Export(PhpTest):
             cfg = r.cfg
         self.assertEqual(r.writes, [])
 
+    def test_tier_rules_go_with_their_peer(self):
+        def rule(ip, iface="opt1"):
+            return {"descr": "Zero-Trust [Vendor]: Default Deny", "interface": iface,
+                    "source": {"address": ip}}
+        keep = [rule("10.6.0.12"), rule("10.6.0.10", "opt9"), {"descr": "mine", "interface": "opt1",
+                "source": {"address": "10.6.0.10"}}]
+        cfg = config(peer("a", "10.6.0.10"), peer("b", "10.6.0.11"), peer("c", "10.6.0.12"))
+        cfg["filter"]["rule"] = [rule("10.6.0.10"), *keep]
+        r = self.post(cfg, "delete_peer", idx="0")
+        self.assertEqual((list(r.peers), r.rules), (["b", "c"], keep))
+        self.assertIn(["filter_configure"], r.calls)
+
+        cfg["filter"]["rule"] = [rule("10.6.0.10"), rule("10.6.0.11/24"), *keep]
+        r = self.post(cfg, "bulk_action", sub_action="delete", indices="0,1")
+        self.assertEqual((list(r.peers), r.rules), (["c"], keep))
+
+        # Reusing the address of a peer deleted in the native GUI.
+        cfg = config()
+        cfg["filter"]["rule"] = [rule("10.6.0.20"), *keep]
+        self.assertEqual(self.add(cfg, tier="admin").rules, keep)
+
     def test_kill_and_disable_override_the_schedule(self):
         off = peer("night", enabled="no", wgx_schedule="nights", wgx_sched_off="1")
         r = self.post(config(off), "kill_peer", tun="tun_wg0", pubkey=key("n"))
