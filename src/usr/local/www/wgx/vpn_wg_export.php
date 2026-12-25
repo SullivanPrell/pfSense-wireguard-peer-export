@@ -648,7 +648,7 @@ try {
     }
     $wg_ok = false;
     if (function_exists('wg_toggle_wireguard')) { @wg_toggle_wireguard(); $wg_ok = true; }
-    if (function_exists('wg_tunnel_sync'))       { @wg_tunnel_sync();       $wg_ok = true; }
+    if (function_exists('wg_tunnel_sync'))       { @wg_tunnel_sync(array_column(config_get_path('installedpackages/wireguard/tunnels/item', []), 'name')); $wg_ok = true; }
     elseif (function_exists('wg_resync'))         { @wg_resync();            $wg_ok = true; }
     $add('WireGuard resync', $wg_ok, $wg_ok ? 'kernel state reconciled' : 'no reload function available on backup');
 

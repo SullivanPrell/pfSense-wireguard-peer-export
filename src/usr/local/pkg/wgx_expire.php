@@ -498,7 +498,8 @@ if ($changed) {
         unset($_wg_inc);
 
         if (function_exists('wg_tunnel_sync')) {
-            wg_tunnel_sync();
+            // The tunnel list is a required argument.
+            wg_tunnel_sync(array_column(config_get_path('installedpackages/wireguard/tunnels/item', []), 'name'));
         } elseif (function_exists('setup_wg')) {
             setup_wg();
         }
