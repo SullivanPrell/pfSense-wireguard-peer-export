@@ -199,6 +199,9 @@ function wgx_install(): void
 
     wgx_repair_tier_rules();
 
+    // Up to 2.0.0 the dashboard kept a world-readable copy of every key here.
+    @unlink('/tmp/wgx_telemetry_cache.json');
+
     // Initialise default settings if not already present
     $settings = wgx_get_settings();
     if (config_get_path('installedpackages/wgexport/config/0', null) === null) {

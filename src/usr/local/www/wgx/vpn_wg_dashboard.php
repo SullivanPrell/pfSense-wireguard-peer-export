@@ -150,16 +150,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         if (!empty($wg_bin)) {
             // Single `wg show all dump` call replaces three separate exec() calls.
             // Peer line columns: iface pubkey preshared endpoint allowed-ips handshake rx tx keepalive
-            $cache_file = '/tmp/wgx_telemetry_cache.json';
-            $cache_life = 3;
+            // Never write it to disk: it holds every private and preshared key.
             $dump_lines = [];
-
-            if (file_exists($cache_file) && (time() - filemtime($cache_file)) < $cache_life) {
-                $dump_lines = json_decode(file_get_contents($cache_file), true) ?? [];
-            } else {
-                exec(escapeshellarg($wg_bin) . ' show all dump 2>/dev/null', $dump_lines);
-                file_put_contents($cache_file, json_encode($dump_lines));
-            }
+            exec(escapeshellarg($wg_bin) . ' show all dump 2>/dev/null', $dump_lines);
 
             foreach ($dump_lines as $line) {
                 $parts = preg_split('/\s+/', trim($line));
