@@ -484,7 +484,7 @@ function wgx_ha_test_connection(array $ha): array
     // Probe 1 — authenticated exec_php echoes a nonce back.
     $nonce = bin2hex(random_bytes(8));
     $probe = wgx_ha_xmlrpc_exec($ip, $port, $user, $pass,
-        "$toreturn = 'wgx_pong_' . '{$nonce}';", $verify, 15);
+        "\$toreturn = 'wgx_pong_' . '{$nonce}';", $verify, 15);
     // $toreturn === 'wgx_pong_XX' is what we want. A stray '1' / '' is what
     // some pfSense builds send back on exec_php when the payload didn't set
     // $toreturn — but our probe now DOES set it, so this is really a legacy
