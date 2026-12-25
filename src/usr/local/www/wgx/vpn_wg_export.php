@@ -2134,8 +2134,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
                 exit();
             }
 
-            $old_settings = wgx_load_settings();
-            $settings = [];
+            // Start from what is stored: this form does not carry every setting.
+            $settings = wgx_load_settings();
             $settings["enforce_psk"] =
                 isset($_POST["enforce_psk"]) && $_POST["enforce_psk"] === "true"
                 ? "true"

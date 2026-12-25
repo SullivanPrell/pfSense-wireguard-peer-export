@@ -113,6 +113,14 @@ class Export(PhpTest):
                 r = self.add(**bad)
                 self.assertEqual((r.json["success"], r.peers), (False, {}))
 
+    def test_saving_settings_keeps_the_ones_not_on_the_form(self):
+        kept = {"ha_sync": {"enabled": "true", "remote_ip": "192.0.2.2"},
+                "quota_limit_gb": "250", "business_hours_start": "7"}
+        r = self.post(config(**kept, default_ka="25"), "save_global", default_ka="15")
+        saved = r.cfg["installedpackages"]["wgexport"]["config"][0]
+        self.assertEqual(saved["default_ka"], "15")
+        self.assertEqual({k: saved.get(k) for k in kept}, kept)
+
     def test_kill_and_disable_override_the_schedule(self):
         off = peer("night", enabled="no", wgx_schedule="nights", wgx_sched_off="1")
         r = self.post(config(off), "kill_peer", tun="tun_wg0", pubkey=key("n"))
