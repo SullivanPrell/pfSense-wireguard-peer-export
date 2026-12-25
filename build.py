@@ -49,7 +49,6 @@ MTIME = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
 OWNED_DIRS = [
     "/usr/local/www/wgx",
     "/usr/local/share/pfSense-pkg-wg-export",
-    "/usr/local/share/pfSense/priv",
 ]
 
 # Upstream shipped a mix of 0600, 0644 and 0711 -- artifacts of the author's

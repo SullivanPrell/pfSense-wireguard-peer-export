@@ -296,7 +296,7 @@ The peer list shows tunnel, public key, allowed IPs, live status, and Rx/Tx usag
 ## 🔒 Security & Architecture
 
 - **100% Offline & Air-Gap Safe:** All frontend libraries are installed locally — no external CDN calls from the WebGUI
-- **Hardened Admin Verification:** Authentication strictly queries the pfSense native system configuration for `admins` group membership
+- **Administrators Only:** The pages use pfSense's own login and page checks and define no privilege of their own, so only the `admin` account, the `admins` group and users with "WebCfg - All pages" can open them
 - **Strict CSRF Protection:** All background interactions use pfSense native tokens
 - **Server-Side Validation:** Inputs sanitised server-side; IP conflicts blocked before writing to config
 - **One-Time Private Keys:** A client's private key is kept in the pfSense config until its configuration is first viewed or exported, then deleted. It is never logged. Older revisions in pfSense's config history, and any config backups made in between, still contain it
