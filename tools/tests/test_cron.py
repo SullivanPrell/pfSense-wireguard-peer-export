@@ -11,6 +11,7 @@ NOW = int(time.time())
 class Cron(PhpTest):
     def test_expired_peer_is_disabled_and_dropped_from_the_kernel(self):
         r = self.run_php(CRON, config(peer("temp", expire_time=str(NOW - 60)), peer("staff")))
+        self.assertEqual([m[0] for m in r.mail], ["WG Suite: Peer 'temp' has expired"])
         self.assertEqual(r.peers["temp"]["enabled"], "no")
         self.assertEqual(r.peers["staff"]["enabled"], "yes")
         self.assertIn(["wg_tunnel_sync", ["tun_wg0", "tun_wg1"]], r.calls)
