@@ -76,11 +76,13 @@ class PhpTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = subprocess.run(
                 ["php", str(Path(__file__).with_name("exec.php"))],
-                input=json.dumps({"file": file, "cfg": cfg, **request}),
-                capture_output=True, text=True,
+                input=json.dumps({"file": file, "cfg": cfg, **request}).encode(),
+                capture_output=True,
                 env={**os.environ, "WGX_TEST_DIR": tmp, **(env or {})},
             )
-        self.assertTrue(p.stdout, p.stderr)
-        r = Result(json.loads(p.stdout))
+            result = Path(tmp, "result.json")
+            self.assertTrue(result.is_file(), p.stderr)
+            r = Result(json.loads(result.read_text()))
+        r.sent = p.stdout  # what the handler flushed itself
         self.assertIsNone(r.error, r.error)
         return r

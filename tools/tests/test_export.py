@@ -1,7 +1,9 @@
 """vpn_wg_export.php request handlers."""
 
+import io
 import re
 import unittest
+import zipfile
 
 import build
 from wgxtest import EXPORT, HOOKS, PhpTest, config, key, peer
@@ -141,6 +143,23 @@ class Export(PhpTest):
         settings = r.cfg["installedpackages"]["wgexport"]["config"][0]
         self.assertEqual(settings["auto_cron"], "false")  # the primary rotates keys, not both
         self.assertIn(["wg_tunnel_sync", ["tun_wg0", "tun_wg1"]], r.calls)
+
+    def test_bulk_export_hands_out_private_keys_once(self):
+        cfg = config(peer("a", privatekey=key("P")), peer("b", "10.6.0.11", privatekey=key("Q")),
+                     peer("c", "10.6.0.12", privatekey=key("R"), tun="gone"))
+        r = self.run_php(EXPORT, cfg, get={"action": "bulk_export", "selected_peers": "0,2"})
+        with zipfile.ZipFile(io.BytesIO(r.sent)) as z:
+            self.assertEqual(z.namelist(), ["a_0.conf"])
+            self.assertIn(b"PrivateKey = " + key("P").encode(), z.read("a_0.conf"))
+        self.assertEqual({n: "privatekey" in p for n, p in r.peers.items()},
+                         {"a": False, "b": True, "c": True})  # c was not in the archive
+        self.assertEqual(len(r.writes), 1)
+
+        # Nothing is purged when the archive could not be built.
+        r = self.run_php(EXPORT, cfg, get={"action": "bulk_export"},
+                         env={"TMPDIR": "/nonexistent"})
+        self.assertIn("error", r.output)
+        self.assertEqual((r.writes, "privatekey" in r.peers["a"]), ([], True))
 
     def test_kill_and_disable_override_the_schedule(self):
         off = peer("night", enabled="no", wgx_schedule="nights", wgx_sched_off="1")

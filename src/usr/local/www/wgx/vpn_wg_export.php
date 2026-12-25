@@ -4660,6 +4660,7 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
 
             $tmp_dir = sys_get_temp_dir() . "/wgx_" . bin2hex(random_bytes(8));
             mkdir($tmp_dir, 0700);
+            $exported = []; // indices of the peers that really are in the archive
 
             try {
                 foreach ($peer_indices as $idx) {
@@ -4742,7 +4743,7 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                     $safe_desc = ltrim($safe_desc, "._");
                     $filename = "{$tmp_dir}/{$safe_desc}_{$idx}.conf";
 
-                    file_put_contents(
+                    $written = file_put_contents(
                         $filename,
                         "# WGX_NAME: " .
                             ($peer["descr"] ?? "") .
@@ -4751,6 +4752,10 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                             "\n" .
                             $conf
                     );
+                    if ($written === false) {
+                        throw new RuntimeException("Could not write the configuration files.");
+                    }
+                    $exported[] = $idx;
                 }
 
                 if (class_exists("ZipArchive")) {
@@ -4765,7 +4770,9 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                     foreach (glob("{$tmp_dir}/*.conf") as $f) {
                         $zip->addFile($f, basename($f));
                     }
-                    $zip->close();
+                    if (!$zip->close()) {
+                        throw new RuntimeException("Could not write the ZIP archive.");
+                    }
 
                     header("Content-Type: application/zip");
                     header(
@@ -4795,11 +4802,12 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                         ],
                         $tar_pipes
                     );
-                    if (is_resource($tar_proc)) {
-                        fclose($tar_pipes[0]);
-                        fclose($tar_pipes[1]);
-                        fclose($tar_pipes[2]);
-                        proc_close($tar_proc);
+                    if (!is_resource($tar_proc)) {
+                        throw new RuntimeException("Could not run tar.");
+                    }
+                    array_map("fclose", $tar_pipes);
+                    if (proc_close($tar_proc) !== 0) {
+                        throw new RuntimeException("Could not write the archive.");
                     }
                     header("Content-Type: application/gzip");
                     header(
@@ -4809,6 +4817,25 @@ if ($_SERVER["REQUEST_METHOD"] === "GET" && isset($_GET["action"])) {
                     readfile($tmp_tgz);
                     @unlink($tmp_tgz);
                     @unlink($tmp_base);
+                }
+
+                // One-time view, as in get_conf_data. PHP stops at the flush if the
+                // browser has gone away, and then the keys are kept.
+                while (ob_get_level() > 0) {
+                    ob_end_flush();
+                }
+                flush();
+                $purged = 0;
+                foreach ($exported as $idx) {
+                    if (!empty($a_peers[$idx]["privatekey"])) {
+                        unset($a_peers[$idx]["privatekey"]);
+                        $purged++;
+                    }
+                }
+                if ($purged > 0) {
+                    config_set_path("installedpackages/wireguard/peers/item", $a_peers);
+                    write_config("WG Suite: Purged {$purged} private key(s) after bulk export");
+                    wgx_ha_maybe_sync(); // the backup holds a copy of the keys
                 }
             } finally {
                 foreach (glob("{$tmp_dir}/*.conf") ?: [] as $f) {
@@ -7305,16 +7332,20 @@ tr[class^='treegrid-parent-'] {
         }
     })();
 
+    const EXPORT_NOTE = "Private keys are deleted from the firewall once they are exported, so this download will be the only copy. Continue?";
+
     function downloadSelected() {
         const sel = [...document.querySelectorAll('.peer-checkbox:checked')].map(c => c.value);
         if (!sel.length) {
             alert("Select at least one peer.");
             return;
         }
+        if (!confirm(EXPORT_NOTE)) return;
         wgxDownload(`/wgx/vpn_wg_export.php?action=bulk_export&selected_peers=${encodeURIComponent(sel.join(','))}`, 'wgx_peers_export.zip');
     }
 
     function downloadAll() {
+        if (!confirm(EXPORT_NOTE)) return;
         wgxDownload('/wgx/vpn_wg_export.php?action=bulk_export', 'wgx_peers_export.zip');
     }
 
