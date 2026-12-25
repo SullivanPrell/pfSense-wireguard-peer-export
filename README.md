@@ -60,7 +60,7 @@ Tunnels can now be deleted directly from the WireGuard Status panel via a trash 
 - Tunnels with peers require an explicit **cascade confirmation**: click OK to delete the tunnel and all its peers from the kernel and config simultaneously
 - A **type-the-tunnel-name prompt** is required in the browser, and the name match is re-enforced server-side — no accidental one-click deletes
 - Cascaded peers are removed from the kernel via `wg set … peer … remove` before the config is touched
-- WGX-managed outbound NAT rules (`WGX: Auto-created outbound NAT for <tun>`) are cleaned up automatically; manually created rules are left untouched
+- WGX-managed outbound NAT rules (`WGX Auto-NAT for <tun>` and the Setup wizard's `WG Auto Setup: Outbound NAT for <description>`) are cleaned up automatically; manually created rules are left untouched
 - Follows all established WGX conventions: CSRF, rate limiting, `config_get_path` / `config_set_path`, audit log, HA sync
 
 ---

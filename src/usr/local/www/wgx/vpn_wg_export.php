@@ -2713,13 +2713,17 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"])) {
             }
 
             // Clean up the WGX-managed outbound NAT rule for this tunnel
-            $nat_tag = "WGX: Auto-created outbound NAT for {$tun_name}";
+            // Compared whole: as a prefix, "tun_wg1" would also match "tun_wg10".
+            $nat_tags = [
+                "WGX Auto-NAT for {$tun_name}",
+                "WG Auto Setup: Outbound NAT for " . ($a_tunnels[$tun_idx]["descr"] ?? ""),
+            ];
             $nat_rules = config_get_path("nat/outbound/rule", []);
             $nat_removed = 0;
             if (is_array($nat_rules) && !empty($nat_rules)) {
                 $nat_keep = [];
                 foreach ($nat_rules as $nr) {
-                    if (is_array($nr) && stripos((string)($nr["descr"] ?? ""), $nat_tag) === 0) {
+                    if (is_array($nr) && in_array($nr["descr"] ?? "", $nat_tags, true)) {
                         $nat_removed++;
                         continue;
                     }

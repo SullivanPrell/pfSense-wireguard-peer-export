@@ -81,6 +81,17 @@ class Export(PhpTest):
         cfg["filter"]["rule"] = [rule("10.6.0.20"), *keep]
         self.assertEqual(self.add(cfg, tier="admin").rules, keep)
 
+    def test_deleting_a_tunnel_removes_its_nat_rules(self):
+        cfg = config()
+        cfg["installedpackages"]["wireguard"]["tunnels"]["item"][1]["descr"] = "Branch"
+        keep = [{"descr": "WGX Auto-NAT for tun_wg10"}, {"descr": "WGX Auto-NAT for tun_wg0"},
+                {"descr": "my own rule"}]
+        cfg["nat"] = {"outbound": {"rule": [{"descr": "WGX Auto-NAT for tun_wg1"}, *keep,
+                      {"descr": "WG Auto Setup: Outbound NAT for Branch"}]}}
+        r = self.post(cfg, "delete_tunnel", tun_name="tun_wg1", confirm_name="tun_wg1")
+        self.assertTrue(r.json["success"], r.output)
+        self.assertEqual(r.cfg["nat"]["outbound"]["rule"], keep)
+
     def test_kill_and_disable_override_the_schedule(self):
         off = peer("night", enabled="no", wgx_schedule="nights", wgx_sched_off="1")
         r = self.post(config(off), "kill_peer", tun="tun_wg0", pubkey=key("n"))
