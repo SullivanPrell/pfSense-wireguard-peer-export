@@ -1041,6 +1041,62 @@ function wgx_get_config_array($type): array
     return $data;
 }
 
+/** Name (opt1, ...) of the enabled pfSense interface a tunnel is assigned to, or "". */
+function wgx_tunnel_iface(string $tun_name): string
+{
+    foreach (config_get_path("interfaces", []) as $opt => $if) {
+        if (($if["if"] ?? "") === $tun_name && isset($if["enable"])) {
+            return (string) $opt;
+        }
+    }
+    return "";
+}
+
+/**
+ * Firewall rules that hold a peer to its tier. Order matters: the first match wins.
+ *
+ * Subnets and aliases go in "address". pfSense reads "network" as an interface
+ * name, and silently drops a rule whose "network" holds a subnet.
+ */
+function wgx_tier_rules(string $tier, string $target, string $iface, string $descr, array $rows): array
+{
+    $rules = [];
+    foreach ($rows as $row) {
+        $v6 = is_ipaddrv6($row["address"]);
+        $src = $row["address"] . ((int) $row["mask"] === ($v6 ? 128 : 32) ? "" : "/" . $row["mask"]);
+        $rule = fn(string $type, array $dst, string $what): array => [
+            "type" => $type,
+            "interface" => $iface,
+            "ipprotocol" => $v6 ? "inet6" : "inet",
+            "protocol" => "any",
+            "source" => ["address" => $src],
+            "destination" => $dst,
+            "descr" => $what,
+            "created" => make_config_revision_entry(),
+        ];
+
+        if ($tier === "internet_only") {
+            foreach ($v6 ? ["fc00::/7"] : ["192.168.0.0/16", "172.16.0.0/12", "10.0.0.0/8"] as $net) {
+                $rules[] = $rule("block", ["address" => $net], "Zero-Trust [BYOD]: Block {$descr} from internal LAN ({$net})");
+            }
+            // Internal networks on public addresses, which is normal for IPv6.
+            foreach (array_keys(config_get_path("interfaces", [])) as $if) {
+                if ($if !== "wan") {
+                    $rules[] = $rule("block", ["network" => $if], "Zero-Trust [BYOD]: Block {$descr} from internal LAN ({$if})");
+                }
+            }
+        } elseif ($tier === "vendor") {
+            // pf rejects the whole ruleset if a rule mixes address families.
+            $host = explode("/", $target)[0];
+            if (!is_ipaddr($host) || is_ipaddrv6($host) === $v6) {
+                $rules[] = $rule("pass", ["address" => $target], "Zero-Trust [Vendor]: Allow {$descr} to target {$target}");
+            }
+            $rules[] = $rule("block", ["any" => true], "Zero-Trust [Vendor]: Default Deny for {$descr}");
+        }
+    }
+    return $rules;
+}
+
 function wgx_valid_tunnel_names()
 {
     $tunnels = wgx_get_config_array("tunnel");
@@ -3340,16 +3396,7 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                 ($_POST["quota_exempt"] ?? "1") === "1" ? "1" : "0";
             $peer_quota_limit = (int) ($_POST["quota_limit_gb"] ?? 0);
             $peer_tier = trim($_POST["tier"] ?? "admin");
-            $peer_target = trim($_POST["target"] ?? "");
-            if (!empty($peer_target) && !is_subnet($peer_target)) {
-                ob_end_clean();
-                header("Content-Type: application/json");
-                echo json_encode([
-                    "success" => false,
-                    "message" => "Invalid target subnet format.",
-                ]);
-                exit();
-            }
+            $peer_target = $peer_tier === "vendor" ? trim($_POST["target"] ?? "") : "";
             $peer_autorotate = (int) ($_POST["autorotate"] ?? 0);
 
             if (!in_array($tun_name, $valid_tunnels, true)) {
@@ -3361,6 +3408,25 @@ Here is your WireGuard VPN configuration for: {$peer_name}
                 ]);
                 exit();
             }
+
+            // Refuse a restricted tier that could not be enforced: the peer would
+            // otherwise be saved with full access.
+            $tun_iface = wgx_tunnel_iface($tun_name);
+            $tier_error = "";
+            if (!in_array($peer_tier, ["admin", "internet_only", "vendor"], true)) {
+                $tier_error = "Unknown access policy.";
+            } elseif ($peer_tier === "vendor" && !is_subnet($peer_target) && !is_ipaddroralias($peer_target)) {
+                $tier_error = "Vendor access needs an Allowed Target: an IP, a subnet or a pfSense alias.";
+            } elseif ($peer_tier !== "admin" && $tun_iface === "") {
+                $tier_error = "Tunnel {$tun_name} is not assigned to an enabled interface, so pfSense cannot filter this peer. Assign it at Interfaces > Assignments, or use the Admin policy.";
+            }
+            if ($tier_error !== "") {
+                ob_end_clean();
+                header("Content-Type: application/json");
+                echo json_encode(["success" => false, "message" => $tier_error]);
+                exit();
+            }
+
             if (!preg_match('/^[A-Za-z0-9+\/]{43}=$/', $publickey)) {
                 ob_end_clean();
                 header("Content-Type: application/json");
@@ -3742,97 +3808,12 @@ Here is your WireGuard VPN configuration for: {$peer_name}
             }
 
             // === ENTERPRISE ZERO-TRUST FIREWALL ENGINE ===
-            if ($peer_tier !== "admin") {
-                if (
-                    !isset($config["filter"]["rule"]) ||
-                    !is_array($config["filter"]["rule"])
-                ) {
-                    $config["filter"]["rule"] = [];
-                } elseif (
-                    !empty($config["filter"]["rule"]) &&
-                    !isset($config["filter"]["rule"][0])
-                ) {
-                    $config["filter"]["rule"] = [$config["filter"]["rule"]];
-                }
-
-                $tun_iface = "";
-                if (
-                    isset($config["interfaces"]) &&
-                    is_array($config["interfaces"])
-                ) {
-                    foreach ($config["interfaces"] as $opt => $if_data) {
-                        if (($if_data["if"] ?? "") === $tun_name) {
-                            $tun_iface = $opt;
-                            break;
-                        }
-                    }
-                }
-
-                if (!empty($tun_iface)) {
-                    $new_zt_rules = [];
-                    foreach ($allowedips_array as $assigned) {
-                        $peer_ip = $assigned["address"];
-
-                        if ($peer_tier === "internet_only") {
-                            // Rule: Block RFC1918 Private Address Space
-                            $rfc1918 = [
-                                "192.168.0.0/16",
-                                "172.16.0.0/12",
-                                "10.0.0.0/8",
-                            ];
-                            foreach ($rfc1918 as $net) {
-                                $new_zt_rules[] = [
-                                    "type" => "block",
-                                    "interface" => $tun_iface,
-                                    "ipprotocol" => "inet",
-                                    "protocol" => "any",
-                                    "source" => ["address" => $peer_ip],
-                                    "destination" => ["network" => $net],
-                                    "descr" => "Zero-Trust [BYOD]: Block {$descr} from internal LAN ({$net})",
-                                    "created" => make_config_revision_entry(),
-                                ];
-                            }
-                        } elseif (
-                            $peer_tier === "vendor" &&
-                            !empty($peer_target)
-                        ) {
-                            // Rule 1: Explicit Pass to Target (Evaluates before block)
-                            $new_zt_rules[] = [
-                                "type" => "pass",
-                                "interface" => $tun_iface,
-                                "ipprotocol" => "inet",
-                                "protocol" => "any",
-                                "source" => ["address" => $peer_ip],
-                                "destination" => ["network" => $peer_target],
-                                "descr" => "Zero-Trust [Vendor]: Allow {$descr} to target {$peer_target}",
-                                "created" => make_config_revision_entry(),
-                            ];
-
-                            // Rule 2: Default Deny (Block All)
-                            $new_zt_rules[] = [
-                                "type" => "block",
-                                "interface" => $tun_iface,
-                                "ipprotocol" => "inet",
-                                "protocol" => "any",
-                                "source" => ["address" => $peer_ip],
-                                "destination" => ["any" => true],
-                                "descr" => "Zero-Trust [Vendor]: Default Deny for {$descr}",
-                                "created" => make_config_revision_entry(),
-                            ];
-                        }
-                    }
-                    if (!empty($new_zt_rules)) {
-                        // Prepend the new Zero-Trust rules to the top of the list so they evaluate first
-                        $config["filter"]["rule"] = array_merge(
-                            $new_zt_rules,
-                            $config["filter"]["rule"]
-                        );
-                        write_config(
-                            "WGX: Auto-deployed Zero-Trust firewall policies for {$descr}"
-                        );
-                        filter_configure();
-                    }
-                }
+            $new_zt_rules = wgx_tier_rules($peer_tier, $peer_target, $tun_iface, $descr, $allowedips_array);
+            if (!empty($new_zt_rules)) {
+                // Prepend, so they are evaluated before the tunnel's allow-all rule.
+                config_set_path("filter/rule", array_merge($new_zt_rules, config_get_path("filter/rule", [])));
+                write_config("WGX: Auto-deployed Zero-Trust firewall policies for {$descr}");
+                filter_configure();
             }
             // ===============================================
 

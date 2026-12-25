@@ -9,6 +9,45 @@ class Export(PhpTest):
     def post(self, cfg: dict, action: str, **fields):
         return self.run_php(EXPORT, cfg, post={"action": action, **fields})
 
+    def add(self, cfg: dict | None = None, **fields):
+        cfg = cfg or config()
+        cfg["filter"]["rule"] = cfg["filter"]["rule"] or [{"descr": "allow all", "type": "pass"}]
+        return self.post(cfg, "add_peer", **{
+            "tun": "tun_wg0", "publickey": key("n"), "descr": "new",
+            "assignedip": "10.6.0.20/32", **fields})
+
+    def test_tier_rules_hold_the_subnet_where_pfsense_reads_it(self):
+        r = self.add(tier="internet_only", assignedip="10.6.0.20/32, fd00:6::20/128")
+        self.assertTrue(r.json["success"], r.output)
+        *tier, last = r.rules
+        self.assertEqual(last["descr"], "allow all")
+        self.assertEqual({x["type"] for x in tier}, {"block"})
+        got = [(x["ipprotocol"], x["source"]["address"], *x["destination"].items()) for x in tier]
+        v4, v6 = ("inet", "10.6.0.20"), ("inet6", "fd00:6::20")
+        self.assertEqual(got, [
+            (*v4, ("address", "192.168.0.0/16")), (*v4, ("address", "172.16.0.0/12")),
+            (*v4, ("address", "10.0.0.0/8")), (*v4, ("network", "lan")), (*v4, ("network", "opt1")),
+            (*v6, ("address", "fc00::/7")), (*v6, ("network", "lan")), (*v6, ("network", "opt1")),
+        ])
+
+    def test_vendor_gets_its_target_and_nothing_else(self):
+        for target in ("192.168.1.50", "192.168.1.0/28", "WGX_THROTTLED"):
+            r = self.add(tier="vendor", target=target)
+            self.assertEqual([(x["type"], x.get("destination")) for x in r.rules[:2]],
+                             [("pass", {"address": target}), ("block", {"any": True})])
+        # An IPv4 target cannot appear in an inet6 rule.
+        r = self.add(tier="vendor", target="192.168.1.50", assignedip="fd00:6::20/128")
+        self.assertEqual([x["type"] for x in r.rules], ["block", "pass"])
+
+    def test_unenforceable_tier_is_refused(self):
+        for bad in ({"tier": "vendor"}, {"tier": "vendor", "target": "no-such-alias"},
+                    {"tier": "guest"}, {"tier": "internet_only", "tun": "tun_wg1"}):
+            with self.subTest(bad):
+                r = self.add(**bad)
+                self.assertFalse(r.json["success"])
+                self.assertEqual((r.peers, r.writes, r.wg), ({}, [], []))
+        self.assertTrue(self.add(tun="tun_wg1").json["success"])
+
     def test_kill_and_disable_override_the_schedule(self):
         off = peer("night", enabled="no", wgx_schedule="nights", wgx_sched_off="1")
         r = self.post(config(off), "kill_peer", tun="tun_wg0", pubkey=key("n"))

@@ -29,9 +29,9 @@ def config(*peers: dict, **settings) -> dict:
     return copy.deepcopy({
         "system": {"user": [{"name": "admin"}]},
         "interfaces": {
-            "wan": {"if": "em0", "ipaddr": "dhcp"},
-            "lan": {"if": "em1", "ipaddr": "192.168.1.1", "subnet": "24"},
-            "opt1": {"if": "tun_wg0", "ipaddr": "10.6.0.1", "subnet": "24"},
+            "wan": {"if": "em0", "ipaddr": "dhcp", "enable": ""},
+            "lan": {"if": "em1", "ipaddr": "192.168.1.1", "subnet": "24", "enable": ""},
+            "opt1": {"if": "tun_wg0", "ipaddr": "10.6.0.1", "subnet": "24", "enable": ""},
         },
         "aliases": {"alias": [{"name": "WGX_THROTTLED", "address": ""}]},
         "filter": {"rule": []},

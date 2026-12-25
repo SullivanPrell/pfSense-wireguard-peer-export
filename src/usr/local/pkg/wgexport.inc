@@ -144,6 +144,39 @@ function wgx_configure_cron(bool $enable): void
     }
 }
 
+/**
+ * Up to 2.0.0, tier rules had their subnet in "network". pfSense reads that as
+ * an interface name and drops the rule, so "internet only" peers could reach the
+ * LAN. Fix the rules of peers that still have a restricted tier; a leftover rule
+ * whose address now belongs to someone else must stay inert.
+ */
+function wgx_repair_tier_rules(): void
+{
+    $restricted = [];
+    foreach (wgx_get_peers() as $p) {
+        if (in_array($p['wgx_tier'] ?? 'admin', ['internet_only', 'vendor'], true)) {
+            $rows = $p['allowedips']['row'] ?? [];
+            $restricted = array_merge($restricted, array_column(isset($rows['address']) ? [$rows] : $rows, 'address'));
+        }
+    }
+
+    $rules = config_get_path('filter/rule', []);
+    $fixed = 0;
+    foreach ($rules as $i => $r) {
+        $net = $r['destination']['network'] ?? '';
+        if (strpos($r['descr'] ?? '', 'Zero-Trust [') === 0 && is_subnet($net) &&
+            in_array($r['source']['address'] ?? '', $restricted, true)) {
+            $rules[$i]['destination'] = ['address' => $net];
+            $fixed++;
+        }
+    }
+    if ($fixed > 0) {
+        config_set_path('filter/rule', $rules);
+        write_config("WG Suite: Repaired {$fixed} access policy rule(s) that pfSense was ignoring");
+        filter_configure();
+    }
+}
+
 // =========================================================================
 // Package install hook
 // Called from wgexport.xml <custom_php_install_command>
@@ -163,6 +196,8 @@ function wgx_install(): void
 
     // Register cron job
     wgx_configure_cron(true);
+
+    wgx_repair_tier_rules();
 
     // Initialise default settings if not already present
     $settings = wgx_get_settings();

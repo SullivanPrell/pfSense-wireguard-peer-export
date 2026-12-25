@@ -28,6 +28,9 @@ CONSTRUCTS = {
     "include", "include_once", "require", "require_once", "eval", "match", "fn",
 }
 
+# Real pfSense functions the fork calls and upstream never did.
+PFSENSE = {"is_ipaddroralias"}
+
 
 def php(*args: str) -> str:
     try:
@@ -69,7 +72,7 @@ def main(fork_dir: str, up_dir: str) -> int:
     # Deleted the definition, kept a caller.
     broken = {n: s for n, s in fork_un.items() if n in up_def}
     # Called a name upstream neither defined nor called — i.e. we invented it.
-    invented = {n: s for n, s in fork_un.items() if n not in up_def and n not in up_un}
+    invented = {n: s for n, s in fork_un.items() if n not in up_def and n not in up_un | PFSENSE}
     external = [n for n in fork_un if n not in broken and n not in invented]
 
     print("=" * 70)

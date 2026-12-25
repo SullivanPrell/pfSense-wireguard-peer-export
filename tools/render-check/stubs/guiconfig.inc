@@ -80,6 +80,9 @@ function is_subnet($v) {
     [$ip, $bits] = explode('/', $v, 2);
     return is_ipaddr($ip) && ctype_digit($bits) && (int)$bits <= (is_ipaddrv6($ip) ? 128 : 32);
 }
+function is_ipaddroralias($v) {
+    return is_ipaddr($v) || in_array($v, array_column(config_get_path('aliases/alias', []), 'name'), true);
+}
 function gen_subnet($ip, $bits) {
     if (!is_ipaddrv4($ip)) { return ''; }
     $l = ip2long($ip); $m = $bits == 0 ? 0 : (~0 << (32 - (int)$bits)) & 0xFFFFFFFF;
