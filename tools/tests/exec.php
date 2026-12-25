@@ -3,7 +3,7 @@
  * exec.php — run one source file against the stub pfSense and report what it did.
  *
  * Reads {file, cfg, post, get, files, eval, tz} as JSON on stdin and writes
- * {output, cfg, writes, calls, cron, mail, wg, error} to result.json. One
+ * {output, cfg, writes, calls, cron, mail, wg, error, audit} to result.json. One
  * process per case, because the request handlers end in exit().
  *
  * The file is copied to a scratch directory with its absolute paths redirected
@@ -62,6 +62,7 @@ register_shutdown_function(function () use (&$error) {
     }
     file_put_contents("$tmp/result.json", json_encode([
         'output' => $out, 'cfg' => $GLOBALS['__cfg'], 'error' => $error,
+        'audit' => (string) @file_get_contents("$tmp/wgx_audit.log"),
         'writes' => $GLOBALS['__writes'] ?? [], 'calls' => $GLOBALS['__calls'] ?? [],
         'cron' => $GLOBALS['__cron'] ?? [], 'mail' => $GLOBALS['__mail'] ?? [],
         'wg' => is_file("$tmp/wg.log") ? file("$tmp/wg.log", FILE_IGNORE_NEW_LINES) : [],

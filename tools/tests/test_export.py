@@ -25,6 +25,7 @@ class Export(PhpTest):
     def test_tier_rules_hold_the_subnet_where_pfsense_reads_it(self):
         r = self.add(tier="internet_only", assignedip="10.6.0.20/32, fd00:6::20/128")
         self.assertTrue(r.json["success"], r.output)
+        self.assertIn("IP=10.6.0.20/32, fd00:6::20/128 tier=internet_only", r.audit)
         *tier, last = r.rules
         self.assertEqual(last["descr"], "allow all")
         self.assertEqual({x["type"] for x in tier}, {"block"})

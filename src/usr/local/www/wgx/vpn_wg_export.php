@@ -3876,7 +3876,7 @@ Here is your WireGuard VPN configuration for: {$peer_name}
             // Audit log — write to dedicated file AND syslog for reliability.
             // syslog routing varies by pfSense version so we maintain our own log.
             $audit_msg = "Peer provisioned: '{$descr}' on tunnel {$tun_name}"
-                . " IP={$assignedip}"
+                . " IP={$assigned_raw}"
                 . " tier={$peer_tier}"
                 . (!empty($verify_warnings) ? ' WARNINGS=' . implode(';', $verify_warnings) : '');
             syslog(LOG_NOTICE, "WG Suite: {$audit_msg}");
